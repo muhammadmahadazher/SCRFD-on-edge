@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scrfd-edge"
+version = "0.1.0"
+description = "Adaptive-precision SCRFD-500M face detection with 5 landmarks on RK3588 edge hardware"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python-headless>=4.8",
+]
+
+[project.optional-dependencies]
+onnx = ["onnxruntime>=1.17"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+scrfd-edge = "scrfd_edge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

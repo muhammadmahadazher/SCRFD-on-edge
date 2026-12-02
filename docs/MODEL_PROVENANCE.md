@@ -1,0 +1,88 @@
+# Model Provenance, Conversion Settings & Preprocessing Contract
+
+Pretrained weights, compiled `.rknn`/`.onnx` models, runtime `.so` binaries, calibration images, and local virtual environments are intentionally excluded from this public repository (`.gitignore`). This document records the exact upstream sources, checksums, and commands to reproduce every Phase 1 artifact locally.
+
+---
+
+## 1. Source Model Provenance
+
+| Artifact | Upstream Source & Pinned Revision | Size | SHA-256 |
+| --- | --- | ---: | --- |
+| `buffalo_sc.zip` | `deepinsight/insightface` release `v0.7` (`https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip`) | 16.1 MiB | `57d31b56b6ffa911c8a73cfc1707c73cab76efe7f13b675a05223bf42de47c72` |
+| `det_500m.onnx` (raw dynamic) | Extracted from `buffalo_sc.zip` (SCRFD-500M with 5 landmarks) | 2,524,817 B | `5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a` |
+| `scrfd_500m_bnkps_640x640.onnx` | Fixed static input `[1, 3, 640, 640]` exported by `scripts/convert_scrfd_rknn.py` (shared input for ONNX CPU ref, INT8, and FP16) | 2,524,817 B | `98cb7b00f99874543cde21b4f63a960b4d2f63bbfa7f68cc36381de817e93673` |
+| `scrfd_500m_bnkps_int8_rk3588.rknn` | Exported with `rknn-toolkit2==2.3.2` (ARM64) for `rk3588` | 1,408,382 B | `46020eaa0e05ec03855909e6fe03b41d3178652b78dd0a3f08b2e6a24ca2d529` |
+| `scrfd_500m_bnkps_fp16_rk3588.rknn` | Exported with `rknn-toolkit2==2.3.2` (ARM64) for `rk3588` | 2,160,124 B | `9d66d38180b3c32cce7e9a2a8f6bc90ef968ee00651bb126b032096ea3ab7683` |
+
+> **License notice:** Upstream InsightFace models in `buffalo_sc.zip` are distributed by InsightFace for non-commercial research purposes; verify license terms before redistribution and supply model files locally rather than committing them to Git.
+
+---
+
+## 2. Conversion Environment & Settings
+
+- **Converter:** `rknn-toolkit2==2.3.2` from pinned `airockchip/rknn-toolkit2` tag `v2.3.2` (commit `42aa1d426c0a9e0869b6374edba009f7208a1926`), installed in an isolated `.venv-convert` environment (`Python 3.12.16`, `onnx==1.16.1`, `numpy==1.26.4`, `protobuf==4.25.4`, `torch==2.2.0`, `setuptools==80.10.2`), keeping the Phase 0 runtime environment (`~/cv-project/.venv`) untouched.
+- **Target platform:** `rk3588` (`optimization_level=3`).
+- **Baked input normalization (both builds):**
+  - `mean_values = [[127.5, 127.5, 127.5]]`
+  - `std_values = [[128.0, 128.0, 128.0]]`
+  - `inputs = ["input.1"]`, `input_size_list = [[1, 3, 640, 640]]`
+- **INT8 build:** `do_quantization=True`, `quantized_dtype="asymmetric_quantized-8"`, `quantized_algorithm="normal"`, `quantized_method="channel"`.
+- **FP16 build:** `do_quantization=False`, `float_dtype="float16"`.
+
+### INT8 Calibration & Verification Images (Permitted Open-Source Samples)
+
+All calibration images were letterboxed to `640×640` using the exact runtime preprocessing contract:
+
+1. `deepinsight/insightface` commit `c6c3af7bd2d0a0bf4b78c78437357f3521aa5d52` (`python-package/insightface/data/images/`): `t1.jpg`, `Tom_Hanks_54745.png`, `mask_black.jpg`, `mask_blue.jpg`, `mask_green.jpg`, `mask_white.jpg`.
+2. `airockchip/rknn_model_zoo` commit `837db8e992815ff8647eadb709f07067f4bc3a71` (`examples/RetinaFace/model/test.jpg`, saved locally as `rknn_retinaface_test.jpg`) — also used as the positive on-board face verification image.
+3. Negative (no-face) test image: `dog_224x224.jpg` from `airockchip/rknn-toolkit2` commit `42aa1d426c0a9e0869b6374edba009f7208a1926` (`rknn-toolkit-lite2/examples/dynamic_shape/dog_224x224.jpg`).
+
+---
+
+## 3. Preprocessing & Output Decoding Contract
+
+1. **Resize & letterbox (`src/scrfd_edge/preprocess.py`):**
+   - Preserve aspect ratio to fit within `640×640` (`scale = min(640/H, 640/W)`).
+   - Anchor the resized image at top-left `(0, 0)` on a zero-filled `640×640` `uint8` canvas (`pad_x=0, pad_y=0`).
+   - Convert `BGR → RGB`.
+2. **Backend tensor format:**
+   - **ONNX Runtime CPU:** `float32` NCHW `[1, 3, 640, 640]` normalized as `(rgb - 127.5) / 128.0`.
+   - **RKNN NPU (INT8 & FP16):** `uint8` RGB NHWC `[1, 640, 640, 3]` (normalization executed inside the compiled RKNN graph).
+3. **Output tensors (9 heads = 3 strides × 3 branches):**
+   - Strides: `[8, 16, 32]`, `num_anchors = 2` → anchor counts `[12800, 3200, 800]` (`16,800` total).
+   - Per stride: scores `(N, 1)`, bbox distances `(N, 4)` scaled by stride, 5-landmark offsets `(N, 10)` scaled by stride.
+4. **Canonical 5-landmark order (`src/scrfd_edge/decoder.py`):**
+   - `0`: `left_eye` (viewer's left / person's right eye)
+   - `1`: `right_eye` (viewer's right / person's left eye)
+   - `2`: `nose`
+   - `3`: `left_mouth`
+   - `4`: `right_mouth`
+5. **Post-processing & inverse remapping:**
+   - Filter by `score >= conf_thresh` (default `0.5`), run greedy IoU NMS (`nms_thresh = 0.4`), and remap boxes and landmarks back to original image pixels via `x_orig = clip((x - pad_x) / scale_x, 0, W)`, `y_orig = clip((y - pad_y) / scale_y, 0, H)`.
+
+---
+
+## 4. Supplying Permitted Models Locally
+
+Place local models under `models/` (gitignored):
+
+```bash
+mkdir -p models calibration_data/images
+
+# 1. Fetch upstream InsightFace buffalo_sc.zip and extract det_500m.onnx
+curl -fLsS https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip -o models/buffalo_sc.zip
+python3 -c "import zipfile; zipfile.ZipFile('models/buffalo_sc.zip').extract('det_500m.onnx', 'models')"
+
+# 2. Populate calibration_data/images/ with representative, permitted face photos
+
+# 3. Convert in an isolated RKNN Toolkit2 2.3.2 venv (works on ARM64 Linux or x86-64 Linux)
+.venv-convert/bin/python scripts/convert_scrfd_rknn.py \
+  --src-onnx models/det_500m.onnx \
+  --out-dir models \
+  --calib-dir calibration_data/images \
+  --precisions int8 fp16 \
+  --target rk3588 \
+  --manifest-out models/conversion_manifest.json
+```
+
+On x86-64 Linux, install the matching `x86_64` wheel from `airockchip/rknn-toolkit2` tag `v2.3.2` (`rknn-toolkit2/packages/x86_64/rknn_toolkit2-2.3.2-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` plus `setuptools<81`) into `.venv-convert` and run the exact same command above.
