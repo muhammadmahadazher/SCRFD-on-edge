@@ -43,11 +43,12 @@ flowchart LR
 | **Phase 1 — SCRFD-500M ONNX CPU Reference** | **PASS** | Fixed `640×640` `det_500m.onnx`; 1 face (`0.8011`) on positive image, `0` on negative image |
 | **Phase 1 — SCRFD-500M RKNN INT8 (On-Board)** | **PASS** | RK3588 `NPU_CORE_0`: `IoU=0.9866` vs ONNX, mean landmark diff `0.661 px`, `0` false positives on negative image |
 | **Phase 1 — SCRFD-500M RKNN FP16 (On-Board)** | **PASS** | RK3588 `NPU_CORE_0`: `IoU=0.9994` vs ONNX, mean landmark diff `0.028 px`, `0` false positives on negative image |
-| **Phase 1 — CPU Unit Tests & PR CI** | **PASS** | 13 synthetic pytest checks (decoding, remapping, confidence filter, NMS, 5-landmark order, CLI) |
-| **Phase 1 — Live Phone Stream Input** | **NOT TESTED** | No smartphone stream URL supplied yet |
-| **Phase 2 — Face Alignment & Embedding** | **PLANNED** | 5-point similarity transform + face embedding model on NPU/CPU |
-| **Phase 3 — Adaptive INT8→FP16 Retry Policy** | **PLANNED** | Landmark-guided uncertainty trigger & latency/accuracy Pareto evaluation |
-| **Phase 4 — Live 1:N FAISS Recognition** | **PLANNED** | End-to-end streaming recognition against 512-D CPU FAISS gallery |
+| **Phase 1 — CPU Unit Tests & PR CI** | **PASS** | Synthetic pytest checks (decoding, remapping, confidence filter, NMS, 5-landmark order, image & video CLI) |
+| **Phase 2 — Prerecorded Demo Stills (`sample_face.png` / `sample_no_face.png`)** | **PASS** | Both INT8 (`0.8001`) and FP16 (`0.7993`) verified box + 5 landmarks on face sample and `0` detections on control |
+| **Phase 2 — Prerecorded MP4 (`demo_input.mp4`, 288 frames)** | **PASS** | INT8 `20.13 FPS` (`41.18 ms` med / `43.50 ms` p95), FP16 `15.73 FPS` (`57.73 ms` med / `58.04 ms` p95); `96/96` normal, `96/96` dimmed, `0/96` no-face |
+| **Live Phone Stream Input** | **NOT TESTED** | No smartphone stream URL supplied yet |
+| **Phase 3 — Face Alignment & Embedding** | **PLANNED** | 5-point similarity transform + face embedding model on NPU/CPU |
+| **Phase 4 — Adaptive INT8→FP16 Retry Policy & Live 1:N FAISS** | **PLANNED** | Landmark-guided uncertainty trigger & live streaming 1:N matching against 512-D CPU FAISS gallery |
 
 ---
 
@@ -64,6 +65,17 @@ Measured on `rknn_retinaface_test.jpg` (`640×427`) and `dog_no_face.jpg` (`224�
 | **RKNN FP16 (`NPU_CORE_0`)** | `0.8013` | `0.9994` | `0.028 / 0.045 px` | `0` | **`57.98`** *(median `57.88`)* | **`64.78`** *(median `63.81`)* |
 
 *Full pipeline latency covers letterbox resize, BGR→RGB preprocessing, model inference, 9-head SCRFD decoding, NMS, and coordinate remapping back to original image pixels.*
+
+### Phase 2 — Prerecorded Demo Video (`demo_input.mp4`, 640×480, Source `24.0 FPS`, 288 Frames, `NPU_CORE_0`)
+
+Run with identical thresholds (`conf=0.50`, `nms=0.40`), `core_mask=0`, `warmup=3`, and `frame_step=1` (all `288` frames: `normal` `0–95`, `dimmed` `96–191`, `no_face` `192–287`):
+
+| Precision | Source FPS | Measured Processing FPS (Full / Detector-Only) | Detector Latency (Med / p95 ms) | Full Pipeline Latency (Med / p95 ms) | `normal` (`0–95`) | `dimmed` (`96–191`) | `no_face` (`192–287`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RKNN INT8** | `24.0` | **`20.13`** / `24.73` | **`41.18`** / **`43.50`** | `49.98` / `58.89` | `96/96` (`0.8222`) | `96/96` (`0.7899`) | `0/96` |
+| **RKNN FP16** | `24.0` | **`15.73`** / `17.23` | **`57.73`** / **`58.04`** | `63.16` / `65.73` | `96/96` (`0.8223`) | `96/96` (`0.7892`) | `0/96` |
+
+*Source FPS (`24.0`) is the container playback rate of `demo_input.mp4` and is reported separately from measured on-board processing FPS.*
 
 ### Phase 0 — MobileNetV2 NPU Smoke Test (Separate Baseline)
 
@@ -119,6 +131,16 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
   --model models/scrfd_500m_bnkps_640x640.onnx \
   --image path/to/face.jpg \
   --output outputs/face_onnx.jpg
+
+# Local MP4 video (INT8 or FP16) with per-segment metrics
+~/cv-project/.venv/bin/python scripts/run_scrfd.py \
+  --precision int8 \
+  --model models/scrfd_500m_bnkps_int8_rk3588.rknn \
+  --video demo_pack/demo_input.mp4 \
+  --conf-thresh 0.50 --nms-thresh 0.40 --core-mask 0 --warmup 3 --frame-step 1 \
+  --segments "normal:0-95,dimmed:96-191,no_face:192-287" \
+  --output outputs/demo_int8.mp4 \
+  --json-out outputs/demo_int8.json
 ```
 
 ---
@@ -137,6 +159,7 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
 │   ├── cli.py                    # CLI argument parsing, warm-up, separate timings
 │   ├── decoder.py                # Multi-stride box & 5-landmark decoding + NMS
 │   ├── preprocess.py             # Letterbox 640x640 preprocessing & coordinate remap
+│   ├── video.py                  # Local MP4 runner, p95/median timings, segment stats
 │   └── visualize.py              # Box, score, and color-coded 5-landmark drawing
 └── tests/test_scrfd.py           # Synthetic CPU-only unit tests
 ```

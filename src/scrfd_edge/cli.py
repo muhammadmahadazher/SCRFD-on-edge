@@ -1,4 +1,4 @@
-"""Reproducible CLI for running SCRFD-500M (INT8, FP16, or ONNX CPU) on a saved image."""
+"""Reproducible CLI for running SCRFD-500M (INT8, FP16, or ONNX CPU) on images or local MP4 videos."""
 
 from __future__ import annotations
 
@@ -14,13 +14,14 @@ import cv2
 from .backends import SCRFDBackend, create_backend
 from .decoder import Detection, decode_scrfd_outputs
 from .preprocess import DEFAULT_INPUT_SIZE, preprocess_image, remap_detections
+from .video import parse_segment_spec, run_video
 from .visualize import annotate_detections
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scrfd-edge",
-        description="Run SCRFD-500M (5 landmarks) on a saved image with INT8/FP16 RKNN or ONNX CPU.",
+        description="Run SCRFD-500M (5 landmarks) on a saved image or local MP4 video with INT8/FP16 RKNN or ONNX CPU.",
     )
     parser.add_argument(
         "--precision",
@@ -34,17 +35,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Path to local .rknn (for int8/fp16) or fixed 640x640 .onnx (for onnx) model file.",
     )
-    parser.add_argument(
+
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument(
         "--image",
-        required=True,
         type=Path,
-        help="Path to input image file.",
+        default=None,
+        help="Path to input still image file.",
     )
+    input_group.add_argument(
+        "--video",
+        type=Path,
+        default=None,
+        help="Path to input local MP4 video file.",
+    )
+
     parser.add_argument(
         "--output",
         type=Path,
         default=None,
-        help="Optional path to save annotated output image (boxes + 5 landmarks + scores).",
+        help="Optional path to save annotated output image (for --image) or annotated MP4 (for --video).",
     )
     parser.add_argument(
         "--json-out",
@@ -74,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--runs",
         type=int,
         default=10,
-        help="Number of timed iterations for model and full pipeline latency (default: 10).",
+        help="Number of timed iterations for still-image mode (default: 10).",
     )
     parser.add_argument(
         "--core-mask",
@@ -86,7 +96,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-detections",
         type=int,
         default=None,
-        help="Optional cap on returned detections after NMS.",
+        help="Optional cap on returned detections per frame after NMS.",
+    )
+
+    # Video-mode options
+    parser.add_argument(
+        "--frame-step",
+        type=int,
+        default=1,
+        help="Process every Nth frame in --video mode (default: 1).",
+    )
+    parser.add_argument(
+        "--start-frame",
+        type=int,
+        default=0,
+        help="Zero-based starting frame index in --video mode (default: 0).",
+    )
+    parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        help="Optional maximum number of processed frames in --video mode.",
+    )
+    seg_group = parser.add_mutually_exclusive_group(required=False)
+    seg_group.add_argument(
+        "--segments",
+        type=str,
+        default=None,
+        help="Optional inclusive frame ranges for --video mode, e.g. 'normal:0-89,dimmed:90-179,no_face:180-269'.",
+    )
+    seg_group.add_argument(
+        "--segments-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file defining video segments (frame or second ranges) for --video mode.",
     )
     return parser
 
@@ -118,7 +161,7 @@ def run_single_image(
         raise RuntimeError(f"OpenCV failed to decode image: {image_path}")
 
     # Precompute once for warm-up and pure model inference timing
-    rgb_u8, nchw_f32, letterbox = preprocess_image(bgr, DEFAULT_INPUT_SIZE)
+    rgb_u8, nchw_f32, _ = preprocess_image(bgr, DEFAULT_INPUT_SIZE)
 
     for _ in range(max(0, warmup)):
         _ = backend.infer_raw(rgb_u8, nchw_f32)
@@ -157,6 +200,7 @@ def run_single_image(
 
     meta = getattr(backend, "metadata", None)
     return {
+        "mode": "image",
         "precision": backend.precision,
         "backend": backend.backend_name,
         "runtime_version": getattr(meta, "runtime_version", None),
@@ -188,14 +232,34 @@ def main(
         parser.error("--warmup must be >= 0")
     if args.runs < 1:
         parser.error("--runs must be >= 1")
+    if args.frame_step < 1:
+        parser.error("--frame-step must be >= 1")
+    if args.start_frame < 0:
+        parser.error("--start-frame must be >= 0")
+    if args.max_frames is not None and args.max_frames < 1:
+        parser.error("--max-frames must be >= 1")
     if not (0.0 <= args.conf_thresh <= 1.0):
         parser.error("--conf-thresh must be in [0.0, 1.0]")
     if not (0.0 <= args.nms_thresh <= 1.0):
         parser.error("--nms-thresh must be in [0.0, 1.0]")
     if not args.model.is_file():
         parser.error(f"Model file not found: {args.model}")
-    if not args.image.is_file():
-        parser.error(f"Image file not found: {args.image}")
+
+    if args.image is not None:
+        if not args.image.is_file():
+            parser.error(f"Image file not found: {args.image}")
+    else:
+        if not args.video.is_file():
+            parser.error(f"Video file not found: {args.video}")
+        if args.segments_json is not None and not args.segments_json.is_file():
+            parser.error(f"Segments JSON file not found: {args.segments_json}")
+
+    parsed_segments = None
+    if args.segments is not None:
+        try:
+            parsed_segments = parse_segment_spec(args.segments)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     backend = backend_factory(
         precision=args.precision,
@@ -203,16 +267,32 @@ def main(
         core_mask=args.core_mask,
     )
     try:
-        report = run_single_image(
-            backend=backend,
-            image_path=args.image,
-            conf_thresh=args.conf_thresh,
-            nms_thresh=args.nms_thresh,
-            warmup=args.warmup,
-            runs=args.runs,
-            output_path=args.output,
-            max_detections=args.max_detections,
-        )
+        if args.image is not None:
+            report = run_single_image(
+                backend=backend,
+                image_path=args.image,
+                conf_thresh=args.conf_thresh,
+                nms_thresh=args.nms_thresh,
+                warmup=args.warmup,
+                runs=args.runs,
+                output_path=args.output,
+                max_detections=args.max_detections,
+            )
+        else:
+            report = run_video(
+                backend=backend,
+                video_path=args.video,
+                conf_thresh=args.conf_thresh,
+                nms_thresh=args.nms_thresh,
+                warmup=args.warmup,
+                frame_step=args.frame_step,
+                start_frame=args.start_frame,
+                max_frames=args.max_frames,
+                output_path=args.output,
+                segments=parsed_segments,
+                segments_json=args.segments_json,
+                max_detections=args.max_detections,
+            )
     finally:
         backend.close()
 
