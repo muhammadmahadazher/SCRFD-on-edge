@@ -1,0 +1,44 @@
+# Python & local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+.venv-*/
+.python/
+.tools/
+.uv-cache/
+venv/
+
+# Models, weights, and runtime binaries (never commit to public repo)
+*.onnx
+*.rknn
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.tflite
+*.so
+*.whl
+models/
+libs/
+vendor/
+
+# Local test outputs, calibration data, private media, and secrets
+artifacts/
+outputs/
+calibration_data/
+data/private/
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.mkv
+.env
+.env.*
+*.log
