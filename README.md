@@ -24,11 +24,11 @@ On edge NPUs, **INT8 quantization** cuts inference latency and memory bandwidth 
 flowchart LR
     A["Smartphone Video Stream<br/>(RTSP / HTTP)<br/><i>Planned — NOT TESTED</i>"] --> B["Letterbox 640x640<br/>BGR->RGB Preprocess<br/><b>Implemented (Phase 1)</b>"]
     B --> C["SCRFD-500M INT8<br/>RK3588 NPU<br/><b>PASS (42.3 ms)</b>"]
-    C --> D{"Landmark-Guided<br/>Retry Policy<br/><i>Planned (Phase 3)</i>"}
+    C --> D{"Landmark-Guided<br/>Retry Policy<br/><i>Planned (Phase 4)</i>"}
     D -- "Low conf / unstable 5-kps" --> E["SCRFD-500M FP16<br/>RK3588 NPU<br/><b>PASS (58.0 ms)</b>"]
-    D -- "High quality" --> F["5-Point Affine<br/>Face Alignment<br/><i>Planned (Phase 2)</i>"]
+    D -- "High quality" --> F["5-Point Similarity<br/>Face Alignment (112x112)<br/><b>PASS (0.34–0.95 ms)</b>"]
     E --> F
-    F --> G["Face Embedding Model<br/>(ArcFace / MobileFaceNet)<br/><i>Planned (Phase 2)</i>"]
+    F --> G["ArcFace Embedding<br/>(w600k_mbf.onnx, CPU)<br/><b>PASS (~19 ms, 512-D)</b>"]
     G --> H["CPU FAISS 1:N Gallery<br/>(512-D IndexFlatIP)<br/><i>Smoke-tested Phase 0;<br/>Integration Planned</i>"]
 ```
 
@@ -46,8 +46,8 @@ flowchart LR
 | **Phase 1 — CPU Unit Tests & PR CI** | **PASS** | Synthetic pytest checks (decoding, remapping, confidence filter, NMS, 5-landmark order, image & video CLI) |
 | **Phase 2 — Prerecorded Demo Stills (`sample_face.png` / `sample_no_face.png`)** | **PASS** | Both INT8 (`0.8001`) and FP16 (`0.7993`) verified box + 5 landmarks on face sample and `0` detections on control |
 | **Phase 2 — Prerecorded MP4 (`demo_input.mp4`, 288 frames)** | **PASS** | INT8 `20.13 FPS` (`41.18 ms` med / `43.50 ms` p95), FP16 `15.73 FPS` (`57.73 ms` med / `58.04 ms` p95); `96/96` normal, `96/96` dimmed, `0/96` no-face |
+| **Phase 3 — 5-Landmark Alignment & CPU Embeddings (`w600k_mbf.onnx`)** | **PASS** | `sample_face.png` INT8 vs FP16 cosine **`0.9982`**, `sample_no_face.png` `0` embeddings; `demo_input.mp4` paired cosine `0.9951–0.9984` (consistency check); 23 CPU tests passing |
 | **Live Phone Stream Input** | **NOT TESTED** | No smartphone stream URL supplied yet |
-| **Phase 3 — Face Alignment & Embedding** | **PLANNED** | 5-point similarity transform + face embedding model on NPU/CPU |
 | **Phase 4 — Adaptive INT8→FP16 Retry Policy & Live 1:N FAISS** | **PLANNED** | Landmark-guided uncertainty trigger & live streaming 1:N matching against 512-D CPU FAISS gallery |
 
 ---
@@ -76,6 +76,20 @@ Run with identical thresholds (`conf=0.50`, `nms=0.40`), `core_mask=0`, `warmup=
 | **RKNN FP16** | `24.0` | **`15.73`** / `17.23` | **`57.73`** / **`58.04`** | `63.16` / `65.73` | `96/96` (`0.8223`) | `96/96` (`0.7892`) | `0/96` |
 
 *Source FPS (`24.0`) is the container playback rate of `demo_input.mp4` and is reported separately from measured on-board processing FPS.*
+
+### Phase 3 — Alignment & Embedding Cross-Precision Consistency (`w600k_mbf.onnx` CPU)
+
+Cross-precision consistency check comparing L2-normalized 512-D ArcFace embeddings (`w600k_mbf.onnx` on `CPUExecutionProvider`, `112×112` RGB `(x - 127.5) / 127.5`) produced from INT8- vs FP16-aligned crops on the Orange Pi 5 Pro (`NPU_CORE_0`, `conf=0.50`, `nms=0.40`):
+
+| Input | Paired Frames / Embeddings | Paired Cosine Similarity (INT8 vs FP16) | 5-KPS Delta (mean / max) | Alignment Latency (Median) | CPU Embedding Latency (Median) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `sample_face.png` (10 runs) | `1` INT8 / `1` FP16 | **`0.998204`** | `0.245 / 0.424 px` | `0.946–0.955 ms` | `18.739–19.041 ms` |
+| `sample_no_face.png` (control) | `0` INT8 / `0` FP16 | `N/A` (no-face **PASS**) | — | — | — |
+| `demo_input.mp4` `normal` (`0, 32, 64, 95`) | `4 / 4` paired | min `0.995143` · med **`0.997724`** · max `0.998386` | `0.260–0.420 px` | `0.341 ms` *(all video)* | `19.933 ms` *(all video)* |
+| `demo_input.mp4` `dimmed` (`96, 128, 160, 191`) | `4 / 4` paired | min `0.995512` · med **`0.996795`** · max `0.997707` | `0.398–0.507 px` | *(included above)* | *(included above)* |
+| `demo_input.mp4` `no_face` (`200, 240, 280`) | `0` INT8 / `0` FP16 | `N/A` (no-face **PASS**) | — | — | — |
+
+*Note: Because `demo_input.mp4` applies synthetic zoom/dimming to one public-domain photograph, these paired cosine similarities measure cross-precision pipeline consistency between INT8 and FP16 detectors rather than multi-identity recognition accuracy.*
 
 ### Phase 0 — MobileNetV2 NPU Smoke Test (Separate Baseline)
 
@@ -141,6 +155,17 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
   --segments "normal:0-95,dimmed:96-191,no_face:192-287" \
   --output outputs/demo_int8.mp4 \
   --json-out outputs/demo_int8.json
+
+# Phase 3: INT8 vs FP16 alignment & CPU ArcFace embedding consistency check
+~/cv-project/.venv/bin/python scripts/compare_embeddings.py \
+  --int8-model models/scrfd_500m_bnkps_int8_rk3588.rknn \
+  --fp16-model models/scrfd_500m_bnkps_fp16_rk3588.rknn \
+  --embed-model models/w600k_mbf.onnx \
+  --face-image demo_pack/sample_face.png \
+  --no-face-image demo_pack/sample_no_face.png \
+  --video demo_pack/demo_input.mp4 \
+  --crops-dir outputs/phase3/crops \
+  --json-out outputs/phase3/consistency_report.json
 ```
 
 ---
@@ -152,16 +177,22 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
 ├── AGENTS.md                     # Branching, PR, CI, and hardware-test policy
 ├── docs/MODEL_PROVENANCE.md      # Source SHA-256, conversion config, preprocessing contract
 ├── scripts/
+│   ├── compare_embeddings.py     # Phase 3 INT8 vs FP16 alignment & embedding consistency CLI
 │   ├── convert_scrfd_rknn.py     # Fixed 640x640 ONNX + RKNN INT8/FP16 converter
-│   └── run_scrfd.py              # Reproducible single-image CLI entrypoint
+│   └── run_scrfd.py              # Reproducible single-image & MP4 video CLI entrypoint
 ├── src/scrfd_edge/
+│   ├── align.py                  # 5-landmark similarity alignment to 112x112 ArcFace template
 │   ├── backends.py               # ONNX CPU and RKNNLite INT8/FP16 backends
 │   ├── cli.py                    # CLI argument parsing, warm-up, separate timings
+│   ├── consistency.py            # Cross-precision INT8 vs FP16 embedding consistency runner
 │   ├── decoder.py                # Multi-stride box & 5-landmark decoding + NMS
+│   ├── embedder.py               # ArcFace ONNX CPU embedder, L2 norm, cosine similarity
 │   ├── preprocess.py             # Letterbox 640x640 preprocessing & coordinate remap
 │   ├── video.py                  # Local MP4 runner, p95/median timings, segment stats
 │   └── visualize.py              # Box, score, and color-coded 5-landmark drawing
-└── tests/test_scrfd.py           # Synthetic CPU-only unit tests
+└── tests/
+    ├── test_phase3.py            # Synthetic CPU tests: alignment, L2 norm, no-face path, CLI
+    └── test_scrfd.py             # Synthetic CPU tests: SCRFD decode, remap, NMS, image/video CLI
 ```
 
 ## Contributing
