@@ -13,6 +13,7 @@ Pretrained weights, compiled `.rknn`/`.onnx` models, runtime `.so` binaries, cal
 | `scrfd_500m_bnkps_640x640.onnx` | Fixed static input `[1, 3, 640, 640]` exported by `scripts/convert_scrfd_rknn.py` (shared input for ONNX CPU ref, INT8, and FP16) | 2,524,817 B | `98cb7b00f99874543cde21b4f63a960b4d2f63bbfa7f68cc36381de817e93673` |
 | `scrfd_500m_bnkps_int8_rk3588.rknn` | Exported with `rknn-toolkit2==2.3.2` (ARM64) for `rk3588` | 1,408,382 B | `46020eaa0e05ec03855909e6fe03b41d3178652b78dd0a3f08b2e6a24ca2d529` |
 | `scrfd_500m_bnkps_fp16_rk3588.rknn` | Exported with `rknn-toolkit2==2.3.2` (ARM64) for `rk3588` | 2,160,124 B | `9d66d38180b3c32cce7e9a2a8f6bc90ef968ee00651bb126b032096ea3ab7683` |
+| `w600k_mbf.onnx` (ArcFace MobileFaceNet) | Extracted from the same `buffalo_sc.zip` (`v0.7`), no re-download | 13,616,099 B | `9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f` |
 
 > **License notice:** Upstream InsightFace models in `buffalo_sc.zip` are distributed by InsightFace for non-commercial research purposes; verify license terms before redistribution and supply model files locally rather than committing them to Git.
 
@@ -59,6 +60,13 @@ All calibration images were letterboxed to `640×640` using the exact runtime pr
    - `4`: `right_mouth`
 5. **Post-processing & inverse remapping:**
    - Filter by `score >= conf_thresh` (default `0.5`), run greedy IoU NMS (`nms_thresh = 0.4`), and remap boxes and landmarks back to original image pixels via `x_orig = clip((x - pad_x) / scale_x, 0, W)`, `y_orig = clip((y - pad_y) / scale_y, 0, H)`.
+
+### Face Alignment & Embedding Contract (`w600k_mbf.onnx`, Phase 3)
+
+- **Alignment (`src/scrfd_edge/align.py`):** 2D similarity transform (`cv2.estimateAffinePartial2D(..., cv2.LMEDS)`) mapping the 5 SCRFD landmarks (`left_eye`, `right_eye`, `nose`, `left_mouth`, `right_mouth`) to the canonical ArcFace `112×112` template, warped via `cv2.warpAffine`.
+- **ONNX graph verified:** input `input.1` `['None', 3, 112, 112]` `float32` (first op is `Conv`, no baked normalization); output `516` `[1, 512]` `float32` (final op is `BatchNormalization`, unnormalized).
+- **Preprocessing (`src/scrfd_edge/embedder.py`):** `112×112` aligned crop, `BGR → RGB`, `(pixel - 127.5) / 127.5` (`[-1.0, 1.0]`), NCHW `[1, 3, 112, 112]` `float32`.
+- **Output post-processing:** L2-normalize the 512-D vector to unit length (`||e||_2 = 1.0`) before computing cosine similarity.
 
 ---
 
