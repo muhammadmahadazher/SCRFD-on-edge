@@ -33,6 +33,7 @@ vendor/
 artifacts/
 outputs/
 calibration_data/
+demo_pack/
 data/private/
 *.jpg
 *.jpeg

@@ -342,3 +342,127 @@ class TestCLI:
         assert "mean_ms" in payload["timing_model_inference"]
         assert "mean_ms" in payload["timing_full_pipeline"]
         assert json.loads(capsys.readouterr().out)["num_detections"] == 1
+
+    def test_video_cli_mutually_exclusive_with_image(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(
+            [
+                "--precision",
+                "int8",
+                "--model",
+                "m.rknn",
+                "--video",
+                "demo.mp4",
+                "--frame-step",
+                "2",
+                "--segments",
+                "normal:0-5,dimmed:6-11,no_face:12-17",
+            ]
+        )
+        assert args.video == Path("demo.mp4")
+        assert args.image is None
+        assert args.frame_step == 2
+
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--precision", "int8", "--model", "m.rknn", "--image", "a.png", "--video", "v.mp4"])
+
+    def test_video_cli_end_to_end_segments_and_metrics(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from scrfd_edge.video import summarize_latencies_ms
+
+        stats = summarize_latencies_ms([10.0, 20.0, 30.0, 40.0, 100.0])
+        assert stats["median_ms"] == pytest.approx(30.0)
+        assert stats["p95_ms"] == pytest.approx(88.0)
+
+        vid_path = tmp_path / "synthetic_demo.mp4"
+        model_path = tmp_path / "dummy.rknn"
+        out_vid = tmp_path / "annotated.mp4"
+        out_json = tmp_path / "video_report.json"
+        model_path.write_bytes(b"mock-rknn")
+
+        # Create a 12-frame 24 FPS synthetic MP4 with 3 brightness-coded segments:
+        # frames 0..3: normal (bright 200), frames 4..7: dimmed (60), frames 8..11: no_face (10)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(vid_path), fourcc, 24.0, (320, 240))
+        assert writer.isOpened()
+        for idx in range(12):
+            val = 200 if idx < 4 else (60 if idx < 8 else 10)
+            writer.write(np.full((240, 320, 3), val, dtype=np.uint8))
+        writer.release()
+
+        raw_face = _make_empty_scrfd_outputs()
+        gt_kps = np.array(
+            [[220, 120], [280, 120], [250, 155], [228, 190], [272, 190]], dtype=np.float32
+        )
+        _inject_synthetic_face(raw_face, 1, 200, 0.91, (190, 80, 310, 220), gt_kps)
+        raw_empty = _make_empty_scrfd_outputs()
+
+        class MockVideoBackend:
+            def __init__(self, precision: str, model_path: Path, core_mask: str = "0") -> None:
+                self.precision = precision
+                self.backend_name = f"mock-{precision}"
+                self.calls = 0
+                self.closed = False
+
+            def infer_raw(self, rgb_uint8: np.ndarray, nchw_float32: np.ndarray) -> list[np.ndarray]:
+                self.calls += 1
+                # Return a face on normal/dimmed brightness, empty on dark no_face frames
+                mean_pix = float(rgb_uint8[:240, :320, :].mean())
+                return raw_face if mean_pix > 30.0 else raw_empty
+
+            def close(self) -> None:
+                self.closed = True
+
+        rc = cli_main(
+            [
+                "--precision",
+                "int8",
+                "--model",
+                str(model_path),
+                "--video",
+                str(vid_path),
+                "--output",
+                str(out_vid),
+                "--json-out",
+                str(out_json),
+                "--warmup",
+                "1",
+                "--frame-step",
+                "2",
+                "--segments",
+                "normal:0-3,dimmed:4-7,no_face:8-11",
+            ],
+            backend_factory=MockVideoBackend,
+        )
+        assert rc == 0
+        assert out_vid.is_file()
+        assert out_json.is_file()
+
+        payload = json.loads(out_json.read_text(encoding="utf-8"))
+        assert payload["mode"] == "video"
+        assert payload["source_fps"] == pytest.approx(24.0, abs=0.5)
+        assert payload["processed_frames"] == 6  # frames 0, 2, 4, 6, 8, 10
+        assert payload["measured_processing_fps"] > 0.0
+        assert "median_ms" in payload["detector_latency_ms"]
+        assert "p95_ms" in payload["detector_latency_ms"]
+
+        segs = payload["segments"]
+        assert segs["normal"]["frames_processed"] == 2
+        assert segs["normal"]["total_detections"] == 2
+        assert segs["dimmed"]["frames_processed"] == 2
+        assert segs["dimmed"]["total_detections"] == 2
+        assert segs["no_face"]["frames_processed"] == 2
+        assert segs["no_face"]["total_detections"] == 0
+
+        # Verify annotated video can be opened and has exactly 6 written frames
+        cap = cv2.VideoCapture(str(out_vid))
+        written = 0
+        while cap.isOpened():
+            ok, _ = cap.read()
+            if not ok:
+                break
+            written += 1
+        cap.release()
+        assert written == 6
+        assert json.loads(capsys.readouterr().out)["processed_frames"] == 6
