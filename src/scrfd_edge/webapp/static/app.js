@@ -230,6 +230,8 @@ async function refreshSettingsAndCameras() {
   const sData = await api("/api/settings");
   const s = sData.settings;
   document.getElementById("set-backend").value = s.detector_backend;
+  document.getElementById("set-input-size").value = s.detector_input_size || "640x640";
+  document.getElementById("set-cadence").value = String(s.live_embed_cadence || 1);
   document.getElementById("set-preset").value = s.preset;
   document.getElementById("set-det-thresh").value = s.det_conf_thresh;
   document.getElementById("set-match-thresh").value = s.match_thresh;
@@ -448,6 +450,8 @@ document.getElementById("settings-form").addEventListener("submit", async (e) =>
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         detector_backend: document.getElementById("set-backend").value,
+        detector_input_size: document.getElementById("set-input-size").value,
+        live_embed_cadence: Number(document.getElementById("set-cadence").value),
         preset: document.getElementById("set-preset").value,
         det_conf_thresh: Number(document.getElementById("set-det-thresh").value),
         match_thresh: Number(document.getElementById("set-match-thresh").value),

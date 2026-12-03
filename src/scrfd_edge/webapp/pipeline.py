@@ -1,4 +1,4 @@
-"""Unified multi-face recognition pipeline with Mali Vulkan FP16 default and automatic CPU fallback."""
+"""Unified multi-face recognition pipeline with CPU FP32 default, Mali Vulkan fallback, rectangular input, and live per-track ArcFace cadence."""
 
 from __future__ import annotations
 
@@ -12,18 +12,25 @@ from typing import Any, Callable, Sequence
 import cv2
 import numpy as np
 
-from ..adaptive import CausalFaceTracker, compute_similarity_landmark_instability
+from ..adaptive import CausalFaceTracker, compute_box_iou, compute_similarity_landmark_instability
 from ..align import align_face
 from ..backends import NcnnVulkanBackend, OnnxCpuBackend, SCRFDBackend
 from ..decoder import Detection, decode_scrfd_outputs
-from ..embedder import ArcFaceOnnxEmbedder, FaceEmbedder
-from ..gallery import LABEL_NO_FACE, LABEL_UNKNOWN, OUTCOME_MATCH, OUTCOME_NO_FACE, OUTCOME_UNKNOWN
+from ..embedder import FaceEmbedder
+from ..gallery import LABEL_NO_FACE, LABEL_UNKNOWN, OUTCOME_MATCH, OUTCOME_UNKNOWN
 from ..preprocess import DEFAULT_INPUT_SIZE, preprocess_image, remap_detections
 
 BACKEND_MALI_FP16 = "mali_vulkan_fp16"
 BACKEND_MALI_FP32 = "mali_vulkan_fp32"
 BACKEND_CPU_ONNX = "cpu_onnx_fp32"
-VALID_BACKENDS = (BACKEND_MALI_FP16, BACKEND_CPU_ONNX, BACKEND_MALI_FP32)
+VALID_BACKENDS = (BACKEND_CPU_ONNX, BACKEND_MALI_FP16, BACKEND_MALI_FP32)
+
+INPUT_SIZE_MAP: dict[str, tuple[int, int]] = {
+    "640x640": (640, 640),
+    "640x384": (640, 384),
+    "480x288": (480, 288),
+}
+VALID_INPUT_SIZES = tuple(INPUT_SIZE_MAP.keys())
 
 PRESET_STANDARD = "standard"
 PRESET_HIGH_SENSITIVITY = "high_sensitivity"
@@ -47,9 +54,20 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def parse_input_size(spec: str | tuple[int, int]) -> tuple[int, int]:
+    if isinstance(spec, tuple):
+        return (int(spec[0]), int(spec[1]))
+    key = str(spec).lower().strip()
+    if key not in INPUT_SIZE_MAP:
+        raise ValueError(f"Unsupported detector_input_size {spec!r}; choose from {VALID_INPUT_SIZES}.")
+    return INPUT_SIZE_MAP[key]
+
+
 @dataclass
 class PipelineSettings:
     detector_backend: str = BACKEND_CPU_ONNX
+    detector_input_size: str = "640x384"
+    live_embed_cadence: int = 3
     det_conf_thresh: float = 0.50
     match_thresh: float = 0.45
     uncertain_det_thresh: float = 0.50
@@ -75,6 +93,8 @@ class FaceResult:
     match_score: float | None
     uncertain: bool
     landmark_instability: float | None = None
+    embedding_fresh: bool = True
+    refresh_reason: str = "every_frame"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +110,8 @@ class FaceResult:
             "landmark_instability": (
                 round(float(self.landmark_instability), 6) if self.landmark_instability is not None else None
             ),
+            "embedding_fresh": self.embedding_fresh,
+            "refresh_reason": self.refresh_reason,
         }
 
 
@@ -103,6 +125,8 @@ class FrameAnalysis:
     detect_ms: float
     embed_total_ms: float
     total_ms: float
+    arcface_calls: int = 0
+    input_size: tuple[int, int] = DEFAULT_INPUT_SIZE
 
     @property
     def has_faces(self) -> bool:
@@ -113,69 +137,211 @@ class FrameAnalysis:
 class TrackTemporalState:
     track_id: int
     last_frame_idx: int
+    last_bbox: np.ndarray
     last_landmarks: np.ndarray
     recent_labels: list[str] = field(default_factory=list)
     recent_match_scores: list[float] = field(default_factory=list)
     last_alert_ts: float = 0.0
     last_alert_key: str | None = None
+    # Live-only per-track cached identity state
+    cached_outcome: str | None = None
+    cached_label: str | None = None
+    cached_person_id: int | None = None
+    cached_match_score: float | None = None
+    cached_gallery_version: int = -1
+    frames_since_embed: int = 0
+    last_embed_frame_idx: int = -999999
+    fresh_confirmation_count: int = 0
+
+    def invalidate_cache(self) -> None:
+        self.cached_outcome = None
+        self.cached_label = None
+        self.cached_person_id = None
+        self.cached_match_score = None
+        self.cached_gallery_version = -1
+        self.frames_since_embed = 0
+
+
+def _boxes_crossing_or_close(a: np.ndarray, b: np.ndarray, iou_thresh: float = 0.05, dist_ratio: float = 1.15) -> bool:
+    if compute_box_iou(a, b) > iou_thresh:
+        return True
+    # Also treat horizontally close boxes with vertical overlap as an ambiguous crossing
+    y_overlap = min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1]))
+    if y_overlap <= 0.0:
+        return False
+    wa = max(1.0, float(a[2] - a[0]))
+    wb = max(1.0, float(b[2] - b[0]))
+    cxa = 0.5 * float(a[0] + a[2])
+    cxb = 0.5 * float(b[0] + b[2])
+    return abs(cxa - cxb) < dist_ratio * 0.5 * (wa + wb)
 
 
 class PerTrackTemporalMemory:
-    """Maintains independent temporal evidence and cooldown state per tracked face."""
+    """Maintains independent temporal evidence, crossing/gallery cache invalidation, and cooldown per track."""
 
     def __init__(self, iou_threshold: float = 0.3, max_missed_frames: int = 8) -> None:
-        self._tracker = CausalFaceTracker(iou_threshold=iou_threshold, max_missed_frames=max_missed_frames)
+        self.iou_threshold = float(iou_threshold)
+        self.max_missed_frames = int(max_missed_frames)
+        self._tracker = CausalFaceTracker(iou_threshold=self.iou_threshold, max_missed_frames=self.max_missed_frames)
         self._tracks: dict[int, TrackTemporalState] = {}
         self._frame_idx = 0
 
     def reset(self) -> None:
-        self._tracker = CausalFaceTracker(iou_threshold=0.3, max_missed_frames=8)
+        self._tracker = CausalFaceTracker(iou_threshold=self.iou_threshold, max_missed_frames=self.max_missed_frames)
         self._tracks.clear()
         self._frame_idx = 0
 
     def step(
         self,
         detections: Sequence[Detection],
-    ) -> list[tuple[int, float | None]]:
-        """Assign causal track IDs and compute per-track landmark instability vs previous frame."""
+    ) -> list[tuple[int, float | None, bool, bool, bool]]:
+        """Assign causal track IDs, expire lost tracks, and detect ambiguous face crossings.
+
+        Returns per-detection tuples: (track_id, landmark_instability, is_new, is_reacquired, is_crossing).
+        """
         fidx = self._frame_idx
         self._frame_idx += 1
+
+        # Expire lost tracks BEFORE matching so lost tracks never retain stale cached identities
+        expired_ids = [
+            tid for tid, st in self._tracks.items() if (fidx - st.last_frame_idx) > self.max_missed_frames
+        ]
+        for tid in expired_ids:
+            del self._tracks[tid]
+
+        # Detect multi-track assignment ambiguity BEFORE tracker update
+        ambiguous_prev_tracks: set[int] = set()
+        det_has_ambiguous_match: list[bool] = []
+        for det in detections:
+            competing = [
+                tid
+                for tid, st in self._tracks.items()
+                if compute_box_iou(det.bbox, st.last_bbox) >= 0.10
+                or _boxes_crossing_or_close(det.bbox, st.last_bbox, iou_thresh=0.10, dist_ratio=0.95)
+            ]
+            if len(competing) >= 2:
+                det_has_ambiguous_match.append(True)
+                ambiguous_prev_tracks.update(competing)
+            else:
+                det_has_ambiguous_match.append(False)
+
+        # Detect pairwise proximity/overlap between detections in the current frame
+        det_crossing: list[bool] = [False] * len(detections)
+        for i in range(len(detections)):
+            for j in range(i + 1, len(detections)):
+                if _boxes_crossing_or_close(detections[i].bbox, detections[j].bbox):
+                    det_crossing[i] = True
+                    det_crossing[j] = True
 
         prev_matches = self._tracker.match_previous(detections, fidx)
         track_ids = self._tracker.update(detections, fidx)
 
-        results: list[tuple[int, float | None]] = []
-        for det, (prev_tid, prev_kps), tid in zip(detections, prev_matches, track_ids):
+        results: list[tuple[int, float | None, bool, bool, bool]] = []
+        for idx, (det, (prev_tid, prev_kps), tid) in enumerate(zip(detections, prev_matches, track_ids)):
             instab: float | None = None
             if prev_tid is not None and prev_kps is not None and prev_tid == tid:
                 instab = compute_similarity_landmark_instability(prev_kps, det.landmarks)
+
             st = self._tracks.get(tid)
+            is_new = st is None
+            is_reacquired = False
+            is_crossing = bool(det_crossing[idx] or det_has_ambiguous_match[idx] or tid in ambiguous_prev_tracks)
+
             if st is None:
-                self._tracks[tid] = TrackTemporalState(
+                st = TrackTemporalState(
                     track_id=tid,
                     last_frame_idx=fidx,
+                    last_bbox=det.bbox.copy(),
                     last_landmarks=det.landmarks.copy(),
                 )
+                self._tracks[tid] = st
             else:
+                if (fidx - st.last_frame_idx) > 1:
+                    is_reacquired = True
                 st.last_frame_idx = fidx
+                st.last_bbox = det.bbox.copy()
                 st.last_landmarks = det.landmarks.copy()
-            results.append((tid, instab))
 
-        # Prune stale tracks
-        stale = [tid for tid, st in self._tracks.items() if (fidx - st.last_frame_idx) > 60]
-        for tid in stale:
-            del self._tracks[tid]
+            # Expire cached identity immediately on reacquisition or ambiguous crossing
+            if is_reacquired or is_crossing:
+                st.invalidate_cache()
+
+            results.append((tid, instab, is_new, is_reacquired, is_crossing))
+
+        # Also expire any other active track involved in an ambiguous crossing
+        for tid in ambiguous_prev_tracks:
+            st = self._tracks.get(tid)
+            if st is not None:
+                st.invalidate_cache()
+
         return results
 
-    def record_identity(self, track_id: int, label: str, score: float | None) -> None:
+    def should_refresh_embedding(
+        self,
+        track_id: int,
+        *,
+        cadence: int,
+        gallery_version: int,
+        uncertain: bool,
+        is_new: bool,
+        is_reacquired: bool,
+        is_crossing: bool,
+    ) -> tuple[bool, str]:
+        if cadence <= 1:
+            return True, "every_frame"
+        st = self._tracks.get(track_id)
+        if st is None or is_new:
+            return True, "new_track"
+        if is_reacquired:
+            st.invalidate_cache()
+            return True, "reacquired_track"
+        if is_crossing:
+            st.invalidate_cache()
+            return True, "ambiguous_crossing"
+        if uncertain:
+            return True, "uncertain_detection"
+        if st.cached_label is None or st.cached_outcome is None:
+            return True, "cache_empty"
+        if st.cached_gallery_version != gallery_version:
+            st.invalidate_cache()
+            return True, "gallery_changed"
+        if st.frames_since_embed >= cadence:
+            return True, "cadence_refresh"
+        st.frames_since_embed += 1
+        return False, "cached"
+
+    def get_cached_identity(self, track_id: int) -> tuple[str, str, int | None, float | None] | None:
+        st = self._tracks.get(track_id)
+        if st is None or st.cached_outcome is None or st.cached_label is None:
+            return None
+        return (st.cached_outcome, st.cached_label, st.cached_person_id, st.cached_match_score)
+
+    def update_fresh_identity(
+        self,
+        track_id: int,
+        *,
+        outcome: str,
+        label: str,
+        person_id: int | None,
+        match_score: float | None,
+        gallery_version: int,
+    ) -> None:
         st = self._tracks.get(track_id)
         if st is None:
             return
+        st.cached_outcome = outcome
+        st.cached_label = label
+        st.cached_person_id = person_id
+        st.cached_match_score = match_score
+        st.cached_gallery_version = int(gallery_version)
+        st.frames_since_embed = 1
+        st.last_embed_frame_idx = self._frame_idx - 1
+        st.fresh_confirmation_count += 1
         st.recent_labels.append(label)
         if len(st.recent_labels) > 10:
             st.recent_labels.pop(0)
-        if score is not None:
-            st.recent_match_scores.append(float(score))
+        if match_score is not None:
+            st.recent_match_scores.append(float(match_score))
             if len(st.recent_match_scores) > 10:
                 st.recent_match_scores.pop(0)
 
@@ -184,7 +350,6 @@ class PerTrackTemporalMemory:
         if st is None:
             return True
         if st.last_alert_key != alert_key:
-            # Allow immediate alert if identity changed from Unknown -> Matched person
             if st.last_alert_key is None or (st.last_alert_key == LABEL_UNKNOWN and alert_key != LABEL_UNKNOWN):
                 st.last_alert_key = alert_key
                 st.last_alert_ts = now_ts
@@ -197,7 +362,7 @@ class PerTrackTemporalMemory:
 
 
 class FallbackDetectorManager:
-    """Manages Mali Vulkan FP16 default detector, CPU ONNX selectable detector, and automatic GPU->CPU fallback."""
+    """Manages CPU ONNX FP32 default detector, Mali Vulkan FP16/FP32, rectangular input shapes, and GPU->CPU fallback."""
 
     def __init__(
         self,
@@ -206,44 +371,73 @@ class FallbackDetectorManager:
         ncnn_param_path: Path,
         ncnn_bin_path: Path,
         preferred_backend: str = BACKEND_CPU_ONNX,
+        input_size: str = "640x384",
         gpu_factory: Callable[[str], SCRFDBackend] | None = None,
         cpu_factory: Callable[[], SCRFDBackend] | None = None,
         cpu_threads: int = 4,
         cpu_allow_spinning: bool = False,
     ) -> None:
         self._onnx_det_path = Path(onnx_det_path)
+        self._models_dir = self._onnx_det_path.parent
         self._ncnn_param_path = Path(ncnn_param_path)
         self._ncnn_bin_path = Path(ncnn_bin_path)
         self._cpu_threads = cpu_threads
         self._cpu_allow_spinning = cpu_allow_spinning
-        self._gpu_factory = gpu_factory or self._default_gpu_factory
-        self._cpu_factory = cpu_factory or self._default_cpu_factory
+        self._custom_gpu_factory = gpu_factory
+        self._custom_cpu_factory = cpu_factory
 
         self._lock = threading.Lock()
-        self._preferred_backend = preferred_backend if preferred_backend in VALID_BACKENDS else BACKEND_MALI_FP16
+        self._preferred_backend = preferred_backend if preferred_backend in VALID_BACKENDS else BACKEND_CPU_ONNX
+        self._input_size_key = input_size if input_size in INPUT_SIZE_MAP else "640x640"
+        self._input_size: tuple[int, int] = INPUT_SIZE_MAP[self._input_size_key]
         self._active_backend: SCRFDBackend | None = None
         self._actual_backend_key: str = BACKEND_CPU_ONNX
         self._actual_backend_label: str = "uninitialized"
-        self._actual_precision: str = "fp32"
+        self._actual_precision: str = "FP32"
         self._fallback_active: bool = False
         self._fallback_reason: str | None = None
         self._fallback_switched_at: str | None = None
 
-        self._initialize_backend(self._preferred_backend)
+        self._initialize_backend(self._preferred_backend, self._input_size_key)
 
-    def _default_gpu_factory(self, precision: str) -> SCRFDBackend:
-        return NcnnVulkanBackend(
-            param_path=self._ncnn_param_path,
-            bin_path=self._ncnn_bin_path,
-            precision=precision,
-            device_substring="Mali-G610",
+    @property
+    def input_size(self) -> tuple[int, int]:
+        with self._lock:
+            return self._input_size
+
+    def _resolve_onnx_path(self, size_key: str) -> tuple[Path, str]:
+        shaped = self._models_dir / f"scrfd_500m_bnkps_{size_key}.onnx"
+        if shaped.is_file():
+            return shaped, size_key
+        return self._onnx_det_path, "640x640"
+
+    def _resolve_ncnn_paths(self, size_key: str) -> tuple[Path, Path, str]:
+        p = self._models_dir / f"scrfd_500m_bnkps_{size_key}.ncnn.param"
+        b = self._models_dir / f"scrfd_500m_bnkps_{size_key}.ncnn.bin"
+        if p.is_file() and b.is_file():
+            return p, b, size_key
+        return self._ncnn_param_path, self._ncnn_bin_path, "640x640"
+
+    def _create_gpu(self, precision: str, size_key: str) -> tuple[SCRFDBackend, str]:
+        if self._custom_gpu_factory is not None:
+            return self._custom_gpu_factory(precision), size_key
+        p, b, actual_key = self._resolve_ncnn_paths(size_key)
+        return (
+            NcnnVulkanBackend(param_path=p, bin_path=b, precision=precision, device_substring="Mali-G610"),
+            actual_key,
         )
 
-    def _default_cpu_factory(self) -> SCRFDBackend:
-        return OnnxCpuBackend(
-            model_path=self._onnx_det_path,
-            intra_op_num_threads=self._cpu_threads,
-            allow_spinning=self._cpu_allow_spinning,
+    def _create_cpu(self, size_key: str) -> tuple[SCRFDBackend, str]:
+        if self._custom_cpu_factory is not None:
+            return self._custom_cpu_factory(), size_key
+        onnx_path, actual_key = self._resolve_onnx_path(size_key)
+        return (
+            OnnxCpuBackend(
+                model_path=onnx_path,
+                intra_op_num_threads=self._cpu_threads,
+                allow_spinning=self._cpu_allow_spinning,
+            ),
+            actual_key,
         )
 
     def _close_active_locked(self) -> None:
@@ -254,10 +448,12 @@ class FallbackDetectorManager:
                 pass
             self._active_backend = None
 
-    def _activate_cpu_locked(self, *, fallback: bool, reason: str | None) -> None:
+    def _activate_cpu_locked(self, size_key: str, *, fallback: bool, reason: str | None) -> None:
         self._close_active_locked()
-        cpu_det = self._cpu_factory()
+        cpu_det, actual_key = self._create_cpu(size_key)
         self._active_backend = cpu_det
+        self._input_size_key = actual_key
+        self._input_size = INPUT_SIZE_MAP[actual_key]
         self._actual_backend_key = BACKEND_CPU_ONNX
         self._actual_backend_label = getattr(cpu_det, "backend_name", "onnxruntime-cpu")
         self._actual_precision = "FP32"
@@ -265,18 +461,20 @@ class FallbackDetectorManager:
         self._fallback_reason = reason
         self._fallback_switched_at = _utc_now_iso() if fallback else None
 
-    def _initialize_backend(self, requested: str) -> None:
+    def _initialize_backend(self, requested: str, size_key: str) -> None:
         with self._lock:
             self._preferred_backend = requested
             if requested == BACKEND_CPU_ONNX:
-                self._activate_cpu_locked(fallback=False, reason=None)
+                self._activate_cpu_locked(size_key, fallback=False, reason=None)
                 return
 
             precision = "fp16" if requested == BACKEND_MALI_FP16 else "fp32"
             try:
                 self._close_active_locked()
-                gpu_det = self._gpu_factory(precision)
+                gpu_det, actual_key = self._create_gpu(precision, size_key)
                 self._active_backend = gpu_det
+                self._input_size_key = actual_key
+                self._input_size = INPUT_SIZE_MAP[actual_key]
                 self._actual_backend_key = requested
                 dev_name = getattr(gpu_det, "device_name", "Mali-G610")
                 self._actual_backend_label = f"ncnn-vulkan ({dev_name})"
@@ -286,14 +484,24 @@ class FallbackDetectorManager:
                 self._fallback_switched_at = None
             except Exception as exc:
                 self._activate_cpu_locked(
+                    size_key,
                     fallback=True,
                     reason=f"GPU init failed ({requested}): {exc}",
                 )
 
-    def set_preferred_backend(self, requested: str) -> dict[str, Any]:
+    def set_preferred_backend(self, requested: str, *, input_size: str | None = None) -> dict[str, Any]:
         if requested not in VALID_BACKENDS:
             raise ValueError(f"Unsupported detector backend {requested!r}; choose from {VALID_BACKENDS}.")
-        self._initialize_backend(requested)
+        size_key = input_size if input_size is not None else self._input_size_key
+        if size_key not in INPUT_SIZE_MAP:
+            raise ValueError(f"Unsupported detector_input_size {size_key!r}; choose from {VALID_INPUT_SIZES}.")
+        self._initialize_backend(requested, size_key)
+        return self.status()
+
+    def set_input_size(self, size_key: str) -> dict[str, Any]:
+        if size_key not in INPUT_SIZE_MAP:
+            raise ValueError(f"Unsupported detector_input_size {size_key!r}; choose from {VALID_INPUT_SIZES}.")
+        self._initialize_backend(self._preferred_backend, size_key)
         return self.status()
 
     def status(self) -> dict[str, Any]:
@@ -303,6 +511,7 @@ class FallbackDetectorManager:
                 "actual_backend_key": self._actual_backend_key,
                 "actual_backend": self._actual_backend_label,
                 "actual_precision": self._actual_precision,
+                "input_size": self._input_size_key,
                 "fallback_active": self._fallback_active,
                 "fallback_reason": self._fallback_reason,
                 "fallback_switched_at": self._fallback_switched_at,
@@ -311,12 +520,17 @@ class FallbackDetectorManager:
     def infer_raw(self, rgb_uint8: np.ndarray, nchw_float32: np.ndarray) -> tuple[list[np.ndarray], dict[str, Any]]:
         with self._lock:
             if self._active_backend is None:
-                self._activate_cpu_locked(fallback=self._preferred_backend != BACKEND_CPU_ONNX, reason="No active detector")
+                self._activate_cpu_locked(
+                    self._input_size_key,
+                    fallback=self._preferred_backend != BACKEND_CPU_ONNX,
+                    reason="No active detector",
+                )
             try:
                 raw = self._active_backend.infer_raw(rgb_uint8, nchw_float32)
             except Exception as exc:
                 if self._actual_backend_key != BACKEND_CPU_ONNX:
                     self._activate_cpu_locked(
+                        self._input_size_key,
                         fallback=True,
                         reason=f"GPU inference error ({self._actual_backend_key}): {exc}",
                     )
@@ -326,6 +540,7 @@ class FallbackDetectorManager:
             meta = {
                 "actual_backend": self._actual_backend_label,
                 "actual_precision": self._actual_precision,
+                "input_size": self._input_size,
                 "fallback_active": self._fallback_active,
                 "fallback_reason": self._fallback_reason,
             }
@@ -359,10 +574,12 @@ class RecognitionPipeline:
         nms_thresh: float = 0.40,
     ) -> tuple[list[Detection], dict[str, Any], float]:
         t0 = time.perf_counter()
-        rgb_u8, nchw_f32, lb = preprocess_image(bgr_image, DEFAULT_INPUT_SIZE)
+        in_size = self.detector_manager.input_size
+        rgb_u8, nchw_f32, lb = preprocess_image(bgr_image, in_size)
         raw, meta = self.detector_manager.infer_raw(rgb_u8, nchw_f32)
+        actual_size = meta.get("input_size", in_size)
         dets = remap_detections(
-            decode_scrfd_outputs(raw, DEFAULT_INPUT_SIZE, conf_threshold=conf_thresh, nms_threshold=nms_thresh),
+            decode_scrfd_outputs(raw, actual_size, conf_threshold=conf_thresh, nms_threshold=nms_thresh),
             lb,
         )
         det_ms = (time.perf_counter() - t0) * 1000.0
@@ -393,6 +610,7 @@ class RecognitionPipeline:
         settings: PipelineSettings,
         *,
         tracker: PerTrackTemporalMemory | None = None,
+        live_embed_cadence: int = 1,
     ) -> FrameAnalysis:
         t_start = time.perf_counter()
         dets, meta, det_ms = self.detect_faces(
@@ -401,21 +619,64 @@ class RecognitionPipeline:
             nms_thresh=settings.nms_thresh,
         )
 
-        track_assignments: list[tuple[int | None, float | None]]
+        # (tid, instab, is_new, is_reacquired, is_crossing)
+        track_assignments: list[tuple[int | None, float | None, bool, bool, bool]]
         if tracker is not None:
-            track_assignments = [(tid, instab) for tid, instab in tracker.step(dets)]
+            track_assignments = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step(dets)]
         else:
-            track_assignments = [(None, None) for _ in dets]
+            track_assignments = [(None, None, True, False, False) for _ in dets]
+
+        gallery_ver = int(getattr(self.gallery_store, "version", 0))
+        effective_cadence = max(1, int(live_embed_cadence)) if tracker is not None else 1
 
         faces: list[FaceResult] = []
+        arcface_calls = 0
         t_emb0 = time.perf_counter()
-        for det, (tid, instab) in zip(dets, track_assignments):
+        for det, (tid, instab, is_new, is_reacq, is_cross) in zip(dets, track_assignments):
+            uncertain = bool(det.score < settings.uncertain_det_thresh)
+            need_refresh = True
+            refresh_reason = "every_frame"
+            if tracker is not None and tid is not None and effective_cadence > 1:
+                need_refresh, refresh_reason = tracker.should_refresh_embedding(
+                    tid,
+                    cadence=effective_cadence,
+                    gallery_version=gallery_ver,
+                    uncertain=uncertain,
+                    is_new=is_new,
+                    is_reacquired=is_reacq,
+                    is_crossing=is_cross,
+                )
+
+            if not need_refresh and tracker is not None and tid is not None:
+                cached = tracker.get_cached_identity(tid)
+                if cached is not None:
+                    outcome, label, person_id, match_score = cached
+                    faces.append(
+                        FaceResult(
+                            track_id=tid,
+                            bbox=[float(v) for v in det.bbox],
+                            landmarks=[[float(x), float(y)] for x, y in det.landmarks],
+                            det_score=float(det.score),
+                            outcome=outcome,
+                            label=label,
+                            person_id=person_id,
+                            match_score=match_score,
+                            uncertain=uncertain,
+                            landmark_instability=instab,
+                            embedding_fresh=False,
+                            refresh_reason="cached",
+                        )
+                    )
+                    continue
+                need_refresh = True
+                refresh_reason = "cache_empty"
+
+            # Fresh alignment from full-resolution source frame + ArcFace + FAISS
             crop, _ = align_face(bgr_image, det.landmarks, image_size=int(self.embedder.input_size[0]))
             with self._embed_lock:
                 emb = self.embedder.embed(crop)
+            arcface_calls += 1
 
-            uncertain = bool(det.score < settings.uncertain_det_thresh)
-            # In high-sensitivity mode, keep identity confirmation conservative for uncertain faces
             effective_match_thresh = settings.match_thresh
             if uncertain and settings.preset == PRESET_HIGH_SENSITIVITY:
                 effective_match_thresh = max(settings.match_thresh, 0.55)
@@ -433,7 +694,14 @@ class RecognitionPipeline:
                 match_score = match.score
 
             if tracker is not None and tid is not None:
-                tracker.record_identity(tid, label, match_score)
+                tracker.update_fresh_identity(
+                    tid,
+                    outcome=outcome,
+                    label=label,
+                    person_id=person_id,
+                    match_score=match_score,
+                    gallery_version=gallery_ver,
+                )
 
             faces.append(
                 FaceResult(
@@ -447,6 +715,8 @@ class RecognitionPipeline:
                     match_score=match_score,
                     uncertain=uncertain,
                     landmark_instability=instab,
+                    embedding_fresh=True,
+                    refresh_reason=refresh_reason,
                 )
             )
         embed_total_ms = (time.perf_counter() - t_emb0) * 1000.0
@@ -461,6 +731,8 @@ class RecognitionPipeline:
             detect_ms=det_ms,
             embed_total_ms=embed_total_ms,
             total_ms=total_ms,
+            arcface_calls=arcface_calls,
+            input_size=meta.get("input_size", DEFAULT_INPUT_SIZE),
         )
 
 
@@ -475,11 +747,11 @@ def draw_frame_analysis(
     for face in analysis.faces:
         x1, y1, x2, y2 = [int(round(v)) for v in face.bbox]
         if face.outcome == OUTCOME_MATCH and not face.uncertain:
-            color = (60, 210, 90)  # green
+            color = (60, 210, 90)
         elif face.uncertain:
-            color = (0, 190, 255)  # amber for uncertain high-sensitivity detection
+            color = (0, 190, 255)
         else:
-            color = (50, 90, 240)  # red-orange for Unknown
+            color = (50, 90, 240)
 
         cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
         for lx, ly in face.landmarks:
@@ -491,6 +763,8 @@ def draw_frame_analysis(
         parts.append(face.label)
         if face.uncertain:
             parts.append("[uncertain]")
+        elif not face.embedding_fresh:
+            parts.append("[cached]")
         if face.match_score is not None:
             parts.append(f"sim={face.match_score:.2f}")
         parts.append(f"det={face.det_score:.2f}")

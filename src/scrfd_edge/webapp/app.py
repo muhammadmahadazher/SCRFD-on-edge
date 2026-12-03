@@ -29,6 +29,7 @@ from .pipeline import (
     BACKEND_CPU_ONNX,
     PRESETS,
     VALID_BACKENDS,
+    VALID_INPUT_SIZES,
     FallbackDetectorManager,
     PerTrackTemporalMemory,
     RecognitionPipeline,
@@ -74,6 +75,8 @@ class CameraUpdateRequest(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     detector_backend: str | None = None
+    detector_input_size: str | None = None
+    live_embed_cadence: int | None = Field(default=None, ge=1, le=15)
     preset: str | None = None
     det_conf_thresh: float | None = Field(default=None, ge=0.05, le=0.99)
     match_thresh: float | None = Field(default=None, ge=0.05, le=0.99)
@@ -164,6 +167,7 @@ def create_app(
             ncnn_param_path=models_path / "scrfd_500m_bnkps_640x640.ncnn.param",
             ncnn_bin_path=models_path / "scrfd_500m_bnkps_640x640.ncnn.bin",
             preferred_backend=init_settings.detector_backend or BACKEND_CPU_ONNX,
+            input_size=init_settings.detector_input_size or "640x384",
         )
 
     if embedder is None:
@@ -300,6 +304,7 @@ def create_app(
             "settings": db.get_settings_dict(),
             "presets": PRESETS,
             "available_backends": list(VALID_BACKENDS),
+            "available_input_sizes": list(VALID_INPUT_SIZES),
         }
 
     @app.get("/api/settings")
@@ -323,11 +328,15 @@ def create_app(
             # Apply preset defaults unless explicitly overridden in same request
             for k in ("det_conf_thresh", "match_thresh", "uncertain_det_thresh"):
                 updates.setdefault(k, PRESETS[preset_name][k])
+        if "detector_input_size" in updates and updates["detector_input_size"] not in VALID_INPUT_SIZES:
+            raise HTTPException(status_code=400, detail=f"Invalid detector_input_size {updates['detector_input_size']!r}.")
         if "detector_backend" in updates:
             req_backend = updates["detector_backend"]
             if req_backend not in VALID_BACKENDS:
                 raise HTTPException(status_code=400, detail=f"Invalid detector_backend {req_backend!r}.")
-            detector_manager.set_preferred_backend(req_backend)
+            detector_manager.set_preferred_backend(req_backend, input_size=updates.get("detector_input_size"))
+        elif "detector_input_size" in updates:
+            detector_manager.set_input_size(updates["detector_input_size"])
 
         new_settings = db.update_settings(updates)
         if "snapshot_retention_days" in updates or "max_snapshots" in updates:

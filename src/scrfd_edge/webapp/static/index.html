@@ -224,6 +224,22 @@
                   <option value="mali_vulkan_fp32">Mali-G610 Vulkan FP32 (PanVK)</option>
                 </select>
               </label>
+              <div class="grid-2-tight">
+                <label>Detector Input Shape
+                  <select id="set-input-size">
+                    <option value="640x384">640×384 (Default, 16:9 Rectangular)</option>
+                    <option value="640x640">640×640 (Square)</option>
+                    <option value="480x288">480×288 (Fast Rectangular)</option>
+                  </select>
+                </label>
+                <label>Live ArcFace Refresh Cadence
+                  <select id="set-cadence">
+                    <option value="3">Every 3 frames (Default, stable tracks)</option>
+                    <option value="5">Every 5 frames (stable tracks)</option>
+                    <option value="1">Every frame (1)</option>
+                  </select>
+                </label>
+              </div>
               <label>Sensitivity Preset
                 <select id="set-preset">
                   <option value="standard">Standard (det 0.50 / match 0.45)</option>

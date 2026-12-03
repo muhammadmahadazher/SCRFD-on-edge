@@ -31,7 +31,13 @@ class ManagedGalleryStore:
         self._lock = threading.RLock()
         self._gallery = FaissFaceGallery(dim=self.dim)
         self._person_ids: list[int] = []
+        self._version: int = 0
         self.rebuild_from_db()
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
 
     @property
     def size(self) -> int:
@@ -55,6 +61,7 @@ class ManagedGalleryStore:
         with self._lock:
             self._gallery = new_gallery
             self._person_ids = person_ids
+            self._version += 1
             self.gallery_dir.mkdir(parents=True, exist_ok=True)
             self._gallery.save(self.gallery_dir)
             return self._gallery.size

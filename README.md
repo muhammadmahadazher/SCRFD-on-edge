@@ -201,7 +201,7 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
 
 An isolated local **FastAPI + SQLite** web application runs on the Orange Pi 5 Pro for one active LAN camera plus uploaded photos and recorded clips using the same multi-face recognition pipeline (`SCRFD-500M` → 5-landmark similarity alignment → `ArcFace` CPU ONNX → `FAISS IndexFlatIP`).
 
-- **Default backend:** **4-thread CPU ONNX FP32 with worker spinning disabled** (`cpu_onnx_fp32`: `intra_op_num_threads=4`, `inter_op_num_threads=1`, `session.intra_op.allow_spinning=0` for both SCRFD and ArcFace — fastest & coolest stable config on RK3588S's 4×A76 + 4×A55 cores after 3-trial 720p sweep and live Honor X9D confirmation), with **Mali-G610 MC4 PanVK Vulkan FP16/FP32** (`mali_vulkan_fp16`, `mali_vulkan_fp32`) selectable in Settings and automatic GPU → CPU fallback with live UI status reporting.
+- **Default backend & live speed mode:** **4-thread CPU ONNX FP32 with worker spinning disabled** (`cpu_onnx_fp32`: `intra_op_num_threads=4`, `inter_op_num_threads=1`, `session.intra_op.allow_spinning=0` for both SCRFD and ArcFace), **`640×384`** rectangular SCRFD input (identical `640×360` active face resolution on 720p feeds without zero-padding waste), and **live-only per-track ArcFace refresh cadence `3`** (refreshes immediately on new, reacquired, uncertain, crossing, or gallery-changed tracks; offline analysis and enrollment always embed every frame). **Mali-G610 MC4 PanVK Vulkan FP16/FP32** remains selectable in Settings with automatic GPU → CPU fallback.
 - **Independent thresholds & presets:** Separate face detection (`det_conf_thresh`) and identity confirmation (`match_thresh`) thresholds, including a **High Sensitivity** preset (`0.28` detect / conservative `0.52` match) that surfaces uncertain faces while keeping confirmation conservative.
 - **Security & privacy:** Argon2id password hashing, expiring server-side sessions, CSRF headers on all state-changing routes, `admin` vs `operator` RBAC, self-signed LAN HTTPS (`openssl`), admin-configured private LAN-only camera endpoints (credentials masked in API/logs), metadata-only events by default with opt-in retention-bounded snapshots, and local-only storage (`data/`, `models/`, `certs/`, `*.db`, `*.faiss`) excluded from Git and Drive sync.
 
@@ -213,8 +213,9 @@ python3.12 -m venv .venv-app
 .venv-app/bin/pip install -e ".[webapp,onnx,vulkan]"
 
 # 2. Place local models under ./models/ (gitignored):
-#    - scrfd_500m_bnkps_640x640.onnx
-#    - scrfd_500m_bnkps_640x640.ncnn.param + .bin (converted via PNNX: pnnx scrfd_500m_bnkps_640x640.onnx inputshape=[1,3,640,640]f32 fp16=0)
+#    - scrfd_500m_bnkps_640x384.onnx (exported via scripts/export_scrfd_shape.py --src det_500m.onnx --dst models/scrfd_500m_bnkps_640x384.onnx --width 640 --height 384)
+#    - scrfd_500m_bnkps_640x640.onnx (fallback / square reference)
+#    - scrfd_500m_bnkps_640x640.ncnn.param + .bin (optional Mali Vulkan fallback)
 #    - w600k_mbf.onnx
 
 # 3. Bootstrap the first local admin account (local shell only)

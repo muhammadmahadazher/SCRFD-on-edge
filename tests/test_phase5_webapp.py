@@ -160,6 +160,7 @@ def _build_test_app(
         ncnn_param_path=tmp_path / "dummy.param",
         ncnn_bin_path=tmp_path / "dummy.bin",
         preferred_backend=BACKEND_MALI_FP16,
+        input_size="640x640",
         gpu_factory=gpu_factory or (lambda prec: SyntheticDetector(f"ncnn-vulkan-{prec}", prec)),
         cpu_factory=cpu_factory or (lambda: SyntheticDetector("onnxruntime-cpu", "fp32")),
     )
@@ -481,9 +482,190 @@ def test_lan_url_policy_stream_disconnect_reconnect_and_gpu_fallback(tmp_path: P
         assert st["processing_median_ms"] is not None
         assert st["processing_p95_ms"] is not None
         assert st["frame_resolution"] == "320x320"
-        assert app.state.db.get_settings_dict()["detector_backend"] == BACKEND_CPU_ONNX
+        s_dict = app.state.db.get_settings_dict()
+        assert s_dict["detector_backend"] == BACKEND_CPU_ONNX
+        assert s_dict["detector_input_size"] == "640x384"
+        assert s_dict["live_embed_cadence"] == 3
         snap = client.get("/api/camera/snapshot")
         assert snap.status_code == 200
         assert snap.headers["content-type"] == "image/jpeg"
 
         assert client.post("/api/cameras/stop", headers=h).status_code == 200
+
+
+def test_live_arcface_cadence_stale_invalidation_and_track_crossings(tmp_path: Path) -> None:
+    """Regression tests for cadence caching, gallery-change invalidation, lost tracks, and crossing tracks."""
+    from scrfd_edge.align import align_face
+    from scrfd_edge.decoder import decode_scrfd_outputs
+    from scrfd_edge.preprocess import preprocess_image, remap_detections
+    from scrfd_edge.webapp.db import Database
+    from scrfd_edge.webapp.gallery_store import ManagedGalleryStore
+    from scrfd_edge.webapp.pipeline import (
+        PerTrackTemporalMemory,
+        PipelineSettings,
+        RecognitionPipeline,
+    )
+
+    # 1. Verify rectangular 640x384 & 480x288 stride grids, remapping to 1280x720, and 5-pt alignment
+    bgr_720p = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for in_w, in_h in ((640, 384), (480, 288)):
+        rgb_u8, nchw, lb = preprocess_image(bgr_720p, (in_w, in_h))
+        assert nchw.shape == (1, 3, in_h, in_w)
+        # Build a valid synthetic detection at stride 32 center
+        s8 = np.zeros(((in_h // 8) * (in_w // 8) * 2, 1), dtype=np.float32)
+        s16 = np.zeros(((in_h // 16) * (in_w // 16) * 2, 1), dtype=np.float32)
+        gw, gh = in_w // 32, in_h // 32
+        s32 = np.zeros((gh * gw * 2, 1), dtype=np.float32)
+        b8 = np.zeros((s8.shape[0], 4), dtype=np.float32)
+        b16 = np.zeros((s16.shape[0], 4), dtype=np.float32)
+        b32 = np.zeros((s32.shape[0], 4), dtype=np.float32)
+        k8 = np.zeros((s8.shape[0], 10), dtype=np.float32)
+        k16 = np.zeros((s16.shape[0], 10), dtype=np.float32)
+        k32 = np.zeros((s32.shape[0], 10), dtype=np.float32)
+        gx, gy = gw // 2, gh // 2
+        aidx = (gy * gw + gx) * 2
+        s32[aidx, 0] = 0.92
+        b32[aidx] = [2.0, 2.0, 2.0, 2.0]
+        k32[aidx] = [-0.6, -0.5, 0.6, -0.5, 0.0, 0.0, -0.5, 0.7, 0.5, 0.7]
+        dets = remap_detections(
+            decode_scrfd_outputs([s8, s16, s32, b8, b16, b32, k8, k16, k32], (in_w, in_h), 0.50, 0.40),
+            lb,
+        )
+        assert len(dets) == 1
+        # Box & landmarks must map into full 1280x720 coordinate space
+        assert 0.0 <= dets[0].bbox[0] < dets[0].bbox[2] <= 1280.0
+        assert 0.0 <= dets[0].bbox[1] < dets[0].bbox[3] <= 720.0
+        crop, _ = align_face(bgr_720p, dets[0].landmarks, image_size=112)
+        assert crop.shape == (112, 112, 3)
+
+    # 2. Controlled multi-frame crossing + gallery change + lost track test
+    scripted_faces: list[list[tuple[float, float, float, float, float]]] = []
+
+    class ScriptedDetector:
+        backend_name = "scripted-cpu"
+        precision = "fp32"
+
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def infer_raw(self, rgb_uint8: np.ndarray, nchw_float32: np.ndarray) -> list[np.ndarray]:
+            faces = scripted_faces[self.idx]
+            self.idx += 1
+            return _make_raw_outputs_for_faces(faces)
+
+        def close(self) -> None:
+            pass
+
+    class CountingEmbedder(SyntheticEmbedder):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def embed(self, bgr_aligned_112: np.ndarray) -> np.ndarray:
+            self.calls += 1
+            return super().embed(bgr_aligned_112)
+
+    db = Database(tmp_path / "cadence.db")
+    gstore = ManagedGalleryStore(db, gallery_dir=tmp_path / "gallery")
+    p_alice = db.create_person("Alice")
+    p_bob = db.create_person("Bob")
+    e_alice = np.zeros(EMBED_DIM, dtype=np.float32); e_alice[0] = 1.0
+    e_bob = np.zeros(EMBED_DIM, dtype=np.float32); e_bob[1] = 1.0
+    db.add_enrollment_sample(p_alice["id"], e_alice, 0.95)
+    db.add_enrollment_sample(p_bob["id"], e_bob, 0.95)
+    gstore.rebuild_from_db()
+
+    det_mgr = FallbackDetectorManager(
+        onnx_det_path=tmp_path / "d.onnx",
+        ncnn_param_path=tmp_path / "d.param",
+        ncnn_bin_path=tmp_path / "d.bin",
+        preferred_backend=BACKEND_CPU_ONNX,
+        input_size="640x640",
+        cpu_factory=lambda: ScriptedDetector(),
+    )
+    emb = CountingEmbedder()
+    pipe = RecognitionPipeline(detector_manager=det_mgr, embedder=emb, gallery_store=gstore)
+    tracker = PerTrackTemporalMemory(iou_threshold=0.3, max_missed_frames=2)
+    settings = PipelineSettings(det_conf_thresh=0.30, match_thresh=0.45, uncertain_det_thresh=0.50)
+
+    def mk_frame(left_r: int, right_r: int) -> np.ndarray:
+        fr = np.zeros((640, 640, 3), dtype=np.uint8)
+        fr[:, :320, 2] = left_r
+        fr[:, 320:, 2] = right_r
+        return fr
+
+    # Frame 0..3: Stable Alice on left (cadence=3 -> fresh on 0, cached on 1 & 2, fresh on 3)
+    # Frame 4: Gallery changed (Alice deleted) -> MUST immediately refresh & return Unknown (no stale reuse!)
+    # Frame 5: Uncertain Alice (det=0.35 < 0.50) -> MUST immediately refresh
+    # Frame 6..7: Two faces separated (Alice re-added left, Bob right)
+    # Frame 8: Two faces CROSSING (overlapping boxes) -> MUST invalidate cache on BOTH & refresh both cleanly with 0 swaps!
+    # Frame 9..11: Empty frames (track expires after max_missed_frames=2)
+    # Frame 12: Reappearance -> MUST be treated as fresh new track
+    scripted_faces.extend([
+        [(160.0, 240.0, 70.0, 80.0, 0.92)],  # 0: new
+        [(162.0, 240.0, 70.0, 80.0, 0.92)],  # 1: cached
+        [(164.0, 240.0, 70.0, 80.0, 0.92)],  # 2: cached
+        [(165.0, 240.0, 70.0, 80.0, 0.92)],  # 3: cadence refresh
+        [(165.0, 240.0, 70.0, 80.0, 0.92)],  # 4: gallery changed (Alice deleted!)
+        [(165.0, 240.0, 70.0, 80.0, 0.35)],  # 5: uncertain det -> must refresh
+        [(180.0, 240.0, 65.0, 75.0, 0.91), (460.0, 240.0, 65.0, 75.0, 0.90)],  # 6: separated Alice + Bob
+        [(205.0, 240.0, 65.0, 75.0, 0.91), (435.0, 240.0, 65.0, 75.0, 0.90)],  # 7: stable separated (cached)
+        [(255.0, 240.0, 65.0, 75.0, 0.91), (365.0, 240.0, 65.0, 75.0, 0.90)],  # 8: crossing overlap (IoU~0.09 < NMS 0.40, > crossing 0.05) -> MUST refresh both!
+        [],  # 9: lost
+        [],  # 10: lost
+        [],  # 11: expired (> max_missed_frames=2)
+        [(160.0, 240.0, 70.0, 80.0, 0.92)],  # 12: new track after expiration
+    ])
+
+    f0 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=3)
+    assert f0.arcface_calls == 1 and f0.faces[0].embedding_fresh is True and f0.faces[0].label == "Alice"
+
+    f1 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=3)
+    assert f1.arcface_calls == 0 and f1.faces[0].embedding_fresh is False and f1.faces[0].label == "Alice"
+
+    f2 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=3)
+    assert f2.arcface_calls == 0 and f2.faces[0].embedding_fresh is False and f2.faces[0].label == "Alice"
+
+    f3 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=3)
+    assert f3.arcface_calls == 1 and f3.faces[0].embedding_fresh is True and f3.faces[0].refresh_reason == "cadence_refresh"
+
+    # Delete Alice from gallery -> frame 4 MUST invalidate stale cache immediately!
+    db.delete_person(p_alice["id"])
+    gstore.rebuild_from_db()
+    f4 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=3)
+    assert f4.arcface_calls == 1 and f4.faces[0].refresh_reason == "gallery_changed"
+    assert f4.faces[0].label == "Unknown"
+
+    # Frame 5: uncertain detection MUST refresh immediately
+    f5 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=3)
+    assert f5.arcface_calls == 1 and f5.faces[0].refresh_reason == "uncertain_detection"
+
+    # Re-enroll Alice and test separated vs crossing tracks
+    p_alice2 = db.create_person("Alice")
+    db.add_enrollment_sample(p_alice2["id"], e_alice, 0.95)
+    gstore.rebuild_from_db()
+
+    f6 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=5)
+    assert f6.arcface_calls == 2
+    assert {f.label for f in f6.faces} == {"Alice", "Bob"}
+
+    f7 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=5)
+    assert f7.arcface_calls == 0  # both stable & separated -> cached
+
+    # Crossing frame 8: boxes overlap/close -> MUST force fresh ArcFace on BOTH tracks and preserve exact identities (0 swaps!)
+    # Put Alice (R=50) on left half (x<320) and Bob (R=100) on right half (x>=320)
+    f8 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=5)
+    assert f8.arcface_calls == 2
+    assert all(f.embedding_fresh and f.refresh_reason == "ambiguous_crossing" for f in f8.faces)
+    left_face = min(f8.faces, key=lambda f: f.bbox[0])
+    right_face = max(f8.faces, key=lambda f: f.bbox[0])
+    assert left_face.label == "Alice" and right_face.label == "Bob"
+
+    # Frames 9..11: empty -> track expires
+    for _ in range(3):
+        fe = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=5)
+        assert fe.arcface_calls == 0 and len(fe.faces) == 0
+
+    # Frame 12: reappearance after expiration -> must be fresh new track
+    f12 = pipe.analyze_frame(mk_frame(50, 100), settings, tracker=tracker, live_embed_cadence=5)
+    assert f12.arcface_calls == 1 and f12.faces[0].refresh_reason == "new_track"
+    db.close()

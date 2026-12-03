@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime, timezone
+import glob
 from pathlib import Path
 import queue
 import threading
@@ -204,8 +205,13 @@ class LiveCameraWorker:
         self._reconnect_count: int = 0
         self._frames_captured: int = 0
         self._frames_processed: int = 0
+        self._frames_displayed: int = 0
         self._dropped_frames: int = 0
-        self._fps_timestamps: deque[float] = deque(maxlen=60)
+        self._arcface_calls_total: int = 0
+        self._capture_timestamps: deque[float] = deque(maxlen=120)
+        self._fps_timestamps: deque[float] = deque(maxlen=120)
+        self._display_timestamps: deque[float] = deque(maxlen=120)
+        self._arcface_events: deque[tuple[float, int]] = deque(maxlen=120)
         self._total_latencies_ms: deque[float] = deque(maxlen=500)
         self._detect_latencies_ms: deque[float] = deque(maxlen=500)
         self._frame_resolution: str | None = None
@@ -236,8 +242,13 @@ class LiveCameraWorker:
             self._reconnect_count = 0
             self._frames_captured = 0
             self._frames_processed = 0
+            self._frames_displayed = 0
             self._dropped_frames = 0
+            self._arcface_calls_total = 0
+            self._capture_timestamps.clear()
             self._fps_timestamps.clear()
+            self._display_timestamps.clear()
+            self._arcface_events.clear()
             self._total_latencies_ms.clear()
             self._detect_latencies_ms.clear()
             self._frame_resolution = None
@@ -316,6 +327,7 @@ class LiveCameraWorker:
                         raise RuntimeError("Stream interrupted or returned empty frame.")
                     with self._lock:
                         self._frames_captured += 1
+                        self._capture_timestamps.append(time.perf_counter())
                         self._latest_raw_bgr = frame
                     self._enqueue_latest(frame)
             except Exception as exc:
@@ -343,17 +355,24 @@ class LiveCameraWorker:
 
             try:
                 settings = self.db.get_pipeline_settings()
-                analysis = self.pipeline.analyze_frame(frame, settings, tracker=self._tracker)
+                analysis = self.pipeline.analyze_frame(
+                    frame,
+                    settings,
+                    tracker=self._tracker,
+                    live_embed_cadence=settings.live_embed_cadence,
+                )
                 now_mono = time.perf_counter()
 
                 with self._lock:
                     self._frames_processed += 1
+                    self._arcface_calls_total += int(analysis.arcface_calls)
                     self._fps_timestamps.append(now_mono)
+                    self._arcface_events.append((now_mono, int(analysis.arcface_calls)))
                     self._total_latencies_ms.append(float(analysis.total_ms))
                     self._detect_latencies_ms.append(float(analysis.detect_ms))
                     self._frame_resolution = f"{frame.shape[1]}x{frame.shape[0]}"
                     self._last_frame_at = _utc_now_iso()
-                    fps = self._compute_fps_locked()
+                    fps = self._compute_rate_locked(self._fps_timestamps)
                     cam_id = self._camera_id
                     cam_name = self._camera_name or "Live Camera"
                     self._latest_faces = [f.to_dict() for f in analysis.faces]
@@ -369,10 +388,15 @@ class LiveCameraWorker:
                         self._latest_annotated_jpeg = buf.tobytes()
                         self._frame_seq += 1
                         self._frame_cond.notify_all()
+                    with self._lock:
+                        self._frames_displayed += 1
+                        self._display_timestamps.append(time.perf_counter())
 
-                # Per-track cooldown-gated event logging
+                # Per-track cooldown-gated event logging: count ONLY fresh embeddings as confirmation evidence
                 now_wall = time.time()
                 for face in analysis.faces:
+                    if not face.embedding_fresh:
+                        continue
                     tid = face.track_id if face.track_id is not None else -1
                     alert_key = f"person:{face.person_id}" if face.person_id is not None else face.label
                     if self._tracker.should_emit_alert(tid, alert_key, now_wall, settings.event_cooldown_s):
@@ -406,13 +430,34 @@ class LiveCameraWorker:
                 with self._lock:
                     self._last_error = f"Inference error: {exc}"
 
-    def _compute_fps_locked(self) -> float:
-        if len(self._fps_timestamps) < 2:
+    @staticmethod
+    def _compute_rate_locked(ts_deque: deque[float]) -> float:
+        if len(ts_deque) < 2:
             return 0.0
-        span = self._fps_timestamps[-1] - self._fps_timestamps[0]
+        span = ts_deque[-1] - ts_deque[0]
         if span <= 1e-6:
             return 0.0
-        return (len(self._fps_timestamps) - 1) / span
+        return (len(ts_deque) - 1) / span
+
+    def _compute_arcface_rate_locked(self) -> float:
+        if len(self._arcface_events) < 2:
+            return 0.0
+        span = self._arcface_events[-1][0] - self._arcface_events[0][0]
+        if span <= 1e-6:
+            return 0.0
+        total_calls = sum(c for _, c in list(self._arcface_events)[1:])
+        return total_calls / span
+
+    @staticmethod
+    def _read_soc_temp_c() -> float | None:
+        temps: list[float] = []
+        for p in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+            try:
+                v = float(Path(p).read_text().strip())
+                temps.append(v / 1000.0 if v > 1000.0 else v)
+            except OSError:
+                pass
+        return round(max(temps), 1) if temps else None
 
     def get_latest_raw_frame(self) -> np.ndarray | None:
         with self._lock:
@@ -448,8 +493,13 @@ class LiveCameraWorker:
         with self._lock:
             self._frames_captured = 0
             self._frames_processed = 0
+            self._frames_displayed = 0
             self._dropped_frames = 0
+            self._arcface_calls_total = 0
+            self._capture_timestamps.clear()
             self._fps_timestamps.clear()
+            self._display_timestamps.clear()
+            self._arcface_events.clear()
             self._total_latencies_ms.clear()
             self._detect_latencies_ms.clear()
             return self.status()
@@ -459,6 +509,11 @@ class LiveCameraWorker:
         with self._lock:
             tot = list(self._total_latencies_ms)
             det = list(self._detect_latencies_ms)
+            proc_fps = round(self._compute_rate_locked(self._fps_timestamps), 2)
+            inc_fps = round(self._compute_rate_locked(self._capture_timestamps), 2)
+            disp_fps = round(self._compute_rate_locked(self._display_timestamps), 2)
+            arc_rate = round(self._compute_arcface_rate_locked(), 2)
+            drop_pct = round(100.0 * self._dropped_frames / max(1, self._frames_captured), 2)
             return {
                 "status": self._status,
                 "camera_id": self._camera_id,
@@ -466,15 +521,23 @@ class LiveCameraWorker:
                 "camera_url": redact_url(self._camera_url or ""),
                 "protocol": self._camera_protocol if self._camera_id is not None else None,
                 "frame_resolution": self._frame_resolution,
-                "processed_fps": round(self._compute_fps_locked(), 2),
+                "incoming_fps": inc_fps,
+                "processed_fps": proc_fps,
+                "displayed_fps": disp_fps,
+                "scrfd_passes_per_sec": proc_fps,
+                "arcface_calls_per_sec": arc_rate,
+                "arcface_calls_total": self._arcface_calls_total,
                 "processing_median_ms": round(float(np.median(tot)), 2) if tot else None,
                 "processing_p95_ms": round(float(np.percentile(tot, 95)), 2) if tot else None,
                 "detect_median_ms": round(float(np.median(det)), 2) if det else None,
                 "detect_p95_ms": round(float(np.percentile(det, 95)), 2) if det else None,
                 "frames_captured": self._frames_captured,
                 "frames_processed": self._frames_processed,
+                "frames_displayed": self._frames_displayed,
                 "dropped_frames": self._dropped_frames,
+                "drop_rate_pct": drop_pct,
                 "reconnect_count": self._reconnect_count,
+                "soc_temp_c": self._read_soc_temp_c(),
                 "last_frame_at": self._last_frame_at,
                 "last_error": self._last_error,
                 "latest_faces": list(self._latest_faces),

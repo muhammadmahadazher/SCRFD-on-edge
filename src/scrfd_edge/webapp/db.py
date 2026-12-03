@@ -16,6 +16,8 @@ from .pipeline import BACKEND_CPU_ONNX, PRESET_STANDARD, PipelineSettings
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "detector_backend": BACKEND_CPU_ONNX,
+    "detector_input_size": "640x384",
+    "live_embed_cadence": 3,
     "det_conf_thresh": 0.50,
     "match_thresh": 0.45,
     "uncertain_det_thresh": 0.50,
@@ -250,6 +252,8 @@ class Database:
         d = self.get_settings_dict()
         return PipelineSettings(
             detector_backend=str(d["detector_backend"]),
+            detector_input_size=str(d.get("detector_input_size", "640x384")),
+            live_embed_cadence=int(d.get("live_embed_cadence", 3)),
             det_conf_thresh=float(d["det_conf_thresh"]),
             match_thresh=float(d["match_thresh"]),
             uncertain_det_thresh=float(d["uncertain_det_thresh"]),
