@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,12 +19,24 @@ from ..backends import NcnnVulkanBackend, OnnxCpuBackend, SCRFDBackend
 from ..decoder import Detection, decode_scrfd_outputs
 from ..embedder import FaceEmbedder
 from ..gallery import LABEL_NO_FACE, LABEL_UNKNOWN, OUTCOME_MATCH, OUTCOME_UNKNOWN
-from ..preprocess import DEFAULT_INPUT_SIZE, preprocess_image, remap_detections
+from ..preprocess import (
+    DEFAULT_INPUT_SIZE,
+    DEFAULT_LOW_LIGHT_LUMA_THRESH,
+    compute_fast_luma_and_thumb,
+    preprocess_image,
+    preprocess_image_nchw,
+    remap_detections,
+)
 
 BACKEND_MALI_FP16 = "mali_vulkan_fp16"
 BACKEND_MALI_FP32 = "mali_vulkan_fp32"
 BACKEND_CPU_ONNX = "cpu_onnx_fp32"
 VALID_BACKENDS = (BACKEND_CPU_ONNX, BACKEND_MALI_FP16, BACKEND_MALI_FP32)
+
+MODEL_SCRFD_500M = "scrfd_500m"
+MODEL_SCRFD_25G = "scrfd_2.5g"
+MODEL_SCRFD_10G = "scrfd_10g"
+VALID_DETECTOR_MODELS = (MODEL_SCRFD_500M, MODEL_SCRFD_25G, MODEL_SCRFD_10G)
 
 INPUT_SIZE_MAP: dict[str, tuple[int, int]] = {
     "640x640": (640, 640),
@@ -34,18 +47,34 @@ VALID_INPUT_SIZES = tuple(INPUT_SIZE_MAP.keys())
 
 PRESET_STANDARD = "standard"
 PRESET_HIGH_SENSITIVITY = "high_sensitivity"
+PRESET_QUALITY = "quality"
 PRESETS: dict[str, dict[str, Any]] = {
     PRESET_STANDARD: {
-        "det_conf_thresh": 0.50,
+        "detector_model": MODEL_SCRFD_500M,
+        "det_conf_thresh": 0.45,
         "match_thresh": 0.45,
         "uncertain_det_thresh": 0.50,
-        "description": "Balanced detection (0.50) and identity confirmation (0.45).",
+        "gated_low_light_clahe": True,
+        "enable_bounded_retry": True,
+        "description": "Calibrated ~20 FPS default (500M @ 0.45 WIDER 0.25-FPPI knee, gated low-light CLAHE, bounded 2.5G retry).",
     },
     PRESET_HIGH_SENSITIVITY: {
+        "detector_model": MODEL_SCRFD_500M,
         "det_conf_thresh": 0.28,
         "match_thresh": 0.52,
         "uncertain_det_thresh": 0.50,
-        "description": "Surfaces uncertain/distant/dim faces (>=0.28) while keeping identity confirmation conservative (>=0.52).",
+        "gated_low_light_clahe": True,
+        "enable_bounded_retry": True,
+        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE and conservative match (>=0.52).",
+    },
+    PRESET_QUALITY: {
+        "detector_model": MODEL_SCRFD_25G,
+        "det_conf_thresh": 0.45,
+        "match_thresh": 0.45,
+        "uncertain_det_thresh": 0.50,
+        "gated_low_light_clahe": True,
+        "enable_bounded_retry": False,
+        "description": "Higher-accuracy SCRFD 2.5G primary detector (+4.2 Medium / +8.2 Hard WIDER AP, ~16 FPS).",
     },
 }
 
@@ -66,12 +95,16 @@ def parse_input_size(spec: str | tuple[int, int]) -> tuple[int, int]:
 @dataclass
 class PipelineSettings:
     detector_backend: str = BACKEND_CPU_ONNX
+    detector_model: str = MODEL_SCRFD_500M
     detector_input_size: str = "640x384"
     live_embed_cadence: int = 3
-    det_conf_thresh: float = 0.50
+    det_conf_thresh: float = 0.45
     match_thresh: float = 0.45
     uncertain_det_thresh: float = 0.50
     nms_thresh: float = 0.40
+    gated_low_light_clahe: bool = True
+    low_light_luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH
+    enable_bounded_retry: bool = True
     preset: str = PRESET_STANDARD
     event_cooldown_s: float = 15.0
     store_snapshots: bool = False
@@ -127,6 +160,11 @@ class FrameAnalysis:
     total_ms: float
     arcface_calls: int = 0
     input_size: tuple[int, int] = DEFAULT_INPUT_SIZE
+    detector_model: str = MODEL_SCRFD_500M
+    clahe_applied: bool = False
+    retry_attempted: bool = False
+    retry_helped: bool = False
+    retry_reason: str | None = None
 
     @property
     def has_faces(self) -> bool:
@@ -361,8 +399,102 @@ class PerTrackTemporalMemory:
         return False
 
 
+class BoundedRetryController:
+    """Rate-capped second-pass trigger using strictly runtime-available signals.
+
+    Signals (evaluated only when the primary detector missed or returned uncertain faces):
+    - track_lost: a face was detected 1-2 frames ago and primary just returned 0 detections
+    - subthresh_candidate: primary raw score map contains a near-threshold candidate in [0.22, conf_thresh)
+    - uncertain_box: primary returned only uncertain detections (< uncertain_thresh)
+    - dim_or_motion_probe: 0 detections with low luma or frame motion, rate-limited by probe_gap_frames
+    """
+
+    def __init__(
+        self,
+        *,
+        window_frames: int = 10,
+        max_retries_per_window: int = 2,
+        min_gap_frames: int = 2,
+        probe_gap_frames: int = 5,
+        subthresh_floor: float = 0.22,
+        motion_mad_thresh: float = 3.5,
+    ) -> None:
+        self.window_frames = max(1, int(window_frames))
+        self.max_retries_per_window = max(1, int(max_retries_per_window))
+        self.min_gap_frames = max(1, int(min_gap_frames))
+        self.probe_gap_frames = max(1, int(probe_gap_frames))
+        self.subthresh_floor = float(subthresh_floor)
+        self.motion_mad_thresh = float(motion_mad_thresh)
+        self.reset()
+
+    def reset(self) -> None:
+        self._frame_idx = 0
+        self._frames_since_face = 0
+        self._prev_thumb: np.ndarray | None = None
+        self._last_retry_fidx = -999999
+        self._last_probe_fidx = -999999
+        self._recent_retries: deque[int] = deque()
+
+    def evaluate(
+        self,
+        primary_dets: Sequence[Detection],
+        raw_max_score: float,
+        *,
+        conf_thresh: float,
+        uncertain_thresh: float,
+        mean_luma: float,
+        thumb: np.ndarray,
+        luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH,
+    ) -> str | None:
+        fidx = self._frame_idx
+        self._frame_idx += 1
+
+        motion_mad = 0.0
+        if self._prev_thumb is not None and self._prev_thumb.shape == thumb.shape:
+            motion_mad = float(np.mean(np.abs(thumb.astype(np.int16) - self._prev_thumb.astype(np.int16))))
+        self._prev_thumb = thumb
+
+        while self._recent_retries and (fidx - self._recent_retries[0]) >= self.window_frames:
+            self._recent_retries.popleft()
+
+        budget_ok = (
+            len(self._recent_retries) < self.max_retries_per_window
+            and (fidx - self._last_retry_fidx) >= self.min_gap_frames
+        )
+
+        reason: str | None = None
+        if len(primary_dets) == 0:
+            if budget_ok:
+                if 0 < self._frames_since_face <= 2:
+                    reason = "track_lost"
+                elif self.subthresh_floor <= raw_max_score < conf_thresh:
+                    reason = "subthresh_candidate"
+                elif (mean_luma < luma_thresh or motion_mad > self.motion_mad_thresh) and (
+                    fidx - self._last_probe_fidx
+                ) >= self.probe_gap_frames:
+                    reason = "dim_or_motion_probe"
+        else:
+            max_det = max(float(d.score) for d in primary_dets)
+            if max_det < uncertain_thresh and budget_ok:
+                reason = "uncertain_box"
+
+        if reason is not None:
+            self._last_retry_fidx = fidx
+            self._recent_retries.append(fidx)
+            if reason == "dim_or_motion_probe":
+                self._last_probe_fidx = fidx
+
+        return reason
+
+    def observe_final_detections(self, final_dets: Sequence[Detection]) -> None:
+        if final_dets:
+            self._frames_since_face = 1
+        elif self._frames_since_face > 0:
+            self._frames_since_face += 1
+
+
 class FallbackDetectorManager:
-    """Manages CPU ONNX FP32 default detector, Mali Vulkan FP16/FP32, rectangular input shapes, and GPU->CPU fallback."""
+    """Manages CPU ONNX FP32 default detector, Quality/Max-Accuracy models, Mali Vulkan fallback, and bounded 2.5G retry."""
 
     def __init__(
         self,
@@ -371,9 +503,11 @@ class FallbackDetectorManager:
         ncnn_param_path: Path,
         ncnn_bin_path: Path,
         preferred_backend: str = BACKEND_CPU_ONNX,
+        detector_model: str = MODEL_SCRFD_500M,
         input_size: str = "640x384",
         gpu_factory: Callable[[str], SCRFDBackend] | None = None,
         cpu_factory: Callable[[], SCRFDBackend] | None = None,
+        secondary_factory: Callable[[], SCRFDBackend] | None = None,
         cpu_threads: int = 4,
         cpu_allow_spinning: bool = False,
     ) -> None:
@@ -385,12 +519,18 @@ class FallbackDetectorManager:
         self._cpu_allow_spinning = cpu_allow_spinning
         self._custom_gpu_factory = gpu_factory
         self._custom_cpu_factory = cpu_factory
+        self._custom_secondary_factory = secondary_factory
 
         self._lock = threading.Lock()
         self._preferred_backend = preferred_backend if preferred_backend in VALID_BACKENDS else BACKEND_CPU_ONNX
+        self._requested_model = detector_model if detector_model in VALID_DETECTOR_MODELS else MODEL_SCRFD_500M
+        self._actual_model = MODEL_SCRFD_500M
         self._input_size_key = input_size if input_size in INPUT_SIZE_MAP else "640x640"
         self._input_size: tuple[int, int] = INPUT_SIZE_MAP[self._input_size_key]
         self._active_backend: SCRFDBackend | None = None
+        self._secondary_backend: SCRFDBackend | None = None
+        self._secondary_input_size_key: str | None = None
+        self._secondary_unavailable: bool = False
         self._actual_backend_key: str = BACKEND_CPU_ONNX
         self._actual_backend_label: str = "uninitialized"
         self._actual_precision: str = "FP32"
@@ -398,18 +538,38 @@ class FallbackDetectorManager:
         self._fallback_reason: str | None = None
         self._fallback_switched_at: str | None = None
 
-        self._initialize_backend(self._preferred_backend, self._input_size_key)
+        self._initialize_backend(self._preferred_backend, self._input_size_key, self._requested_model)
 
     @property
     def input_size(self) -> tuple[int, int]:
         with self._lock:
             return self._input_size
 
-    def _resolve_onnx_path(self, size_key: str) -> tuple[Path, str]:
-        shaped = self._models_dir / f"scrfd_500m_bnkps_{size_key}.onnx"
+    @property
+    def detector_model(self) -> str:
+        with self._lock:
+            return self._actual_model
+
+    @property
+    def needs_rgb_uint8(self) -> bool:
+        with self._lock:
+            if self._active_backend is None:
+                return True
+            return bool(getattr(self._active_backend, "needs_rgb_uint8", True))
+
+    def _resolve_onnx_path(self, size_key: str, model_key: str) -> tuple[Path, str, str]:
+        prefix = f"{model_key}_bnkps"
+        shaped = self._models_dir / f"{prefix}_{size_key}.onnx"
         if shaped.is_file():
-            return shaped, size_key
-        return self._onnx_det_path, "640x640"
+            return shaped, size_key, model_key
+        sq = self._models_dir / f"{prefix}_640x640.onnx"
+        if sq.is_file():
+            return sq, "640x640", model_key
+        # Safe fallback to 500M when optional 2.5G/10G weights are not present locally
+        shaped_500 = self._models_dir / f"scrfd_500m_bnkps_{size_key}.onnx"
+        if shaped_500.is_file():
+            return shaped_500, size_key, MODEL_SCRFD_500M
+        return self._onnx_det_path, "640x640", MODEL_SCRFD_500M
 
     def _resolve_ncnn_paths(self, size_key: str) -> tuple[Path, Path, str]:
         p = self._models_dir / f"scrfd_500m_bnkps_{size_key}.ncnn.param"
@@ -427,10 +587,10 @@ class FallbackDetectorManager:
             actual_key,
         )
 
-    def _create_cpu(self, size_key: str) -> tuple[SCRFDBackend, str]:
+    def _create_cpu(self, size_key: str, model_key: str) -> tuple[SCRFDBackend, str, str]:
         if self._custom_cpu_factory is not None:
-            return self._custom_cpu_factory(), size_key
-        onnx_path, actual_key = self._resolve_onnx_path(size_key)
+            return self._custom_cpu_factory(), size_key, model_key
+        onnx_path, actual_key, actual_model = self._resolve_onnx_path(size_key, model_key)
         return (
             OnnxCpuBackend(
                 model_path=onnx_path,
@@ -438,6 +598,7 @@ class FallbackDetectorManager:
                 allow_spinning=self._cpu_allow_spinning,
             ),
             actual_key,
+            actual_model,
         )
 
     def _close_active_locked(self) -> None:
@@ -448,24 +609,41 @@ class FallbackDetectorManager:
                 pass
             self._active_backend = None
 
-    def _activate_cpu_locked(self, size_key: str, *, fallback: bool, reason: str | None) -> None:
+    def _close_secondary_locked(self) -> None:
+        if self._secondary_backend is not None:
+            try:
+                self._secondary_backend.close()
+            except Exception:
+                pass
+            self._secondary_backend = None
+            self._secondary_input_size_key = None
+
+    def _activate_cpu_locked(
+        self, size_key: str, model_key: str, *, fallback: bool, reason: str | None
+    ) -> None:
         self._close_active_locked()
-        cpu_det, actual_key = self._create_cpu(size_key)
+        cpu_det, actual_key, actual_model = self._create_cpu(size_key, model_key)
         self._active_backend = cpu_det
         self._input_size_key = actual_key
         self._input_size = INPUT_SIZE_MAP[actual_key]
+        self._actual_model = actual_model
         self._actual_backend_key = BACKEND_CPU_ONNX
         self._actual_backend_label = getattr(cpu_det, "backend_name", "onnxruntime-cpu")
         self._actual_precision = "FP32"
         self._fallback_active = fallback
         self._fallback_reason = reason
         self._fallback_switched_at = _utc_now_iso() if fallback else None
+        if self._secondary_input_size_key != actual_key:
+            self._close_secondary_locked()
+            self._secondary_unavailable = False
 
-    def _initialize_backend(self, requested: str, size_key: str) -> None:
+    def _initialize_backend(self, requested: str, size_key: str, model_key: str | None = None) -> None:
         with self._lock:
             self._preferred_backend = requested
-            if requested == BACKEND_CPU_ONNX:
-                self._activate_cpu_locked(size_key, fallback=False, reason=None)
+            req_model = model_key if model_key is not None else self._requested_model
+            self._requested_model = req_model if req_model in VALID_DETECTOR_MODELS else MODEL_SCRFD_500M
+            if requested == BACKEND_CPU_ONNX or self._requested_model != MODEL_SCRFD_500M:
+                self._activate_cpu_locked(size_key, self._requested_model, fallback=False, reason=None)
                 return
 
             precision = "fp16" if requested == BACKEND_MALI_FP16 else "fp32"
@@ -475,6 +653,7 @@ class FallbackDetectorManager:
                 self._active_backend = gpu_det
                 self._input_size_key = actual_key
                 self._input_size = INPUT_SIZE_MAP[actual_key]
+                self._actual_model = MODEL_SCRFD_500M
                 self._actual_backend_key = requested
                 dev_name = getattr(gpu_det, "device_name", "Mali-G610")
                 self._actual_backend_label = f"ncnn-vulkan ({dev_name})"
@@ -485,32 +664,95 @@ class FallbackDetectorManager:
             except Exception as exc:
                 self._activate_cpu_locked(
                     size_key,
+                    self._requested_model,
                     fallback=True,
                     reason=f"GPU init failed ({requested}): {exc}",
                 )
 
-    def set_preferred_backend(self, requested: str, *, input_size: str | None = None) -> dict[str, Any]:
+    def set_preferred_backend(
+        self,
+        requested: str,
+        *,
+        input_size: str | None = None,
+        detector_model: str | None = None,
+    ) -> dict[str, Any]:
         if requested not in VALID_BACKENDS:
             raise ValueError(f"Unsupported detector backend {requested!r}; choose from {VALID_BACKENDS}.")
         size_key = input_size if input_size is not None else self._input_size_key
         if size_key not in INPUT_SIZE_MAP:
             raise ValueError(f"Unsupported detector_input_size {size_key!r}; choose from {VALID_INPUT_SIZES}.")
-        self._initialize_backend(requested, size_key)
+        model_key = detector_model if detector_model is not None else self._requested_model
+        if model_key not in VALID_DETECTOR_MODELS:
+            raise ValueError(f"Unsupported detector_model {model_key!r}; choose from {VALID_DETECTOR_MODELS}.")
+        self._initialize_backend(requested, size_key, model_key)
         return self.status()
 
     def set_input_size(self, size_key: str) -> dict[str, Any]:
         if size_key not in INPUT_SIZE_MAP:
             raise ValueError(f"Unsupported detector_input_size {size_key!r}; choose from {VALID_INPUT_SIZES}.")
-        self._initialize_backend(self._preferred_backend, size_key)
+        self._initialize_backend(self._preferred_backend, size_key, self._requested_model)
         return self.status()
+
+    def set_detector_model(self, model_key: str) -> dict[str, Any]:
+        if model_key not in VALID_DETECTOR_MODELS:
+            raise ValueError(f"Unsupported detector_model {model_key!r}; choose from {VALID_DETECTOR_MODELS}.")
+        self._initialize_backend(self._preferred_backend, self._input_size_key, model_key)
+        return self.status()
+
+    def has_secondary_detector(self) -> bool:
+        with self._lock:
+            if self._actual_model != MODEL_SCRFD_500M:
+                return False
+            if self._custom_secondary_factory is not None:
+                return True
+            if self._secondary_backend is not None:
+                return True
+            if self._secondary_unavailable:
+                return False
+            sec_path = self._models_dir / f"scrfd_2.5g_bnkps_{self._input_size_key}.onnx"
+            return sec_path.is_file()
+
+    def infer_secondary_raw(self, nchw_float32: np.ndarray) -> list[np.ndarray] | None:
+        """Lazily load and run the stronger SCRFD-2.5G model on the exact same preprocessed NCHW tensor."""
+        with self._lock:
+            if self._actual_model != MODEL_SCRFD_500M or self._secondary_unavailable:
+                return None
+            if self._secondary_backend is None:
+                if self._custom_secondary_factory is not None:
+                    self._secondary_backend = self._custom_secondary_factory()
+                    self._secondary_input_size_key = self._input_size_key
+                else:
+                    sec_path = self._models_dir / f"scrfd_2.5g_bnkps_{self._input_size_key}.onnx"
+                    if not sec_path.is_file():
+                        self._secondary_unavailable = True
+                        return None
+                    self._secondary_backend = OnnxCpuBackend(
+                        model_path=sec_path,
+                        intra_op_num_threads=self._cpu_threads,
+                        allow_spinning=self._cpu_allow_spinning,
+                    )
+                    self._secondary_input_size_key = self._input_size_key
+            dummy_rgb = np.empty((0, 0, 3), dtype=np.uint8)
+            return self._secondary_backend.infer_raw(dummy_rgb, nchw_float32)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            sec_avail = (
+                self._actual_model == MODEL_SCRFD_500M
+                and (
+                    self._custom_secondary_factory is not None
+                    or self._secondary_backend is not None
+                    or (self._models_dir / f"scrfd_2.5g_bnkps_{self._input_size_key}.onnx").is_file()
+                )
+            )
             return {
                 "preferred_backend": self._preferred_backend,
                 "actual_backend_key": self._actual_backend_key,
                 "actual_backend": self._actual_backend_label,
                 "actual_precision": self._actual_precision,
+                "detector_model": self._actual_model,
+                "requested_detector_model": self._requested_model,
+                "secondary_retry_available": sec_avail,
                 "input_size": self._input_size_key,
                 "fallback_active": self._fallback_active,
                 "fallback_reason": self._fallback_reason,
@@ -522,6 +764,7 @@ class FallbackDetectorManager:
             if self._active_backend is None:
                 self._activate_cpu_locked(
                     self._input_size_key,
+                    self._requested_model,
                     fallback=self._preferred_backend != BACKEND_CPU_ONNX,
                     reason="No active detector",
                 )
@@ -531,6 +774,7 @@ class FallbackDetectorManager:
                 if self._actual_backend_key != BACKEND_CPU_ONNX:
                     self._activate_cpu_locked(
                         self._input_size_key,
+                        self._requested_model,
                         fallback=True,
                         reason=f"GPU inference error ({self._actual_backend_key}): {exc}",
                     )
@@ -540,6 +784,7 @@ class FallbackDetectorManager:
             meta = {
                 "actual_backend": self._actual_backend_label,
                 "actual_precision": self._actual_precision,
+                "detector_model": self._actual_model,
                 "input_size": self._input_size,
                 "fallback_active": self._fallback_active,
                 "fallback_reason": self._fallback_reason,
@@ -549,6 +794,7 @@ class FallbackDetectorManager:
     def close(self) -> None:
         with self._lock:
             self._close_active_locked()
+            self._close_secondary_locked()
 
 
 class RecognitionPipeline:
@@ -570,18 +816,79 @@ class RecognitionPipeline:
         self,
         bgr_image: np.ndarray,
         *,
-        conf_thresh: float = 0.50,
+        conf_thresh: float = 0.45,
         nms_thresh: float = 0.40,
+        uncertain_thresh: float = 0.50,
+        gated_low_light_clahe: bool = False,
+        low_light_luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH,
+        enable_bounded_retry: bool = False,
+        retry_controller: BoundedRetryController | None = None,
     ) -> tuple[list[Detection], dict[str, Any], float]:
         t0 = time.perf_counter()
         in_size = self.detector_manager.input_size
-        rgb_u8, nchw_f32, lb = preprocess_image(bgr_image, in_size)
+
+        mean_luma = 128.0
+        thumb: np.ndarray | None = None
+        if gated_low_light_clahe or (enable_bounded_retry and retry_controller is not None):
+            mean_luma, thumb = compute_fast_luma_and_thumb(bgr_image)
+        apply_clahe = bool(gated_low_light_clahe and mean_luma < low_light_luma_thresh)
+
+        if self.detector_manager.needs_rgb_uint8:
+            rgb_u8, nchw_f32, lb = preprocess_image(bgr_image, in_size, apply_clahe=apply_clahe)
+        else:
+            nchw_f32, lb = preprocess_image_nchw(bgr_image, in_size, apply_clahe=apply_clahe)
+            rgb_u8 = np.empty((0, 0, 3), dtype=np.uint8)
         raw, meta = self.detector_manager.infer_raw(rgb_u8, nchw_f32)
         actual_size = meta.get("input_size", in_size)
         dets = remap_detections(
             decode_scrfd_outputs(raw, actual_size, conf_threshold=conf_thresh, nms_threshold=nms_thresh),
             lb,
         )
+
+        retry_attempted = False
+        retry_helped = False
+        retry_reason: str | None = None
+        if (
+            enable_bounded_retry
+            and retry_controller is not None
+            and self.detector_manager.has_secondary_detector()
+        ):
+            raw_max = max((float(np.max(t)) for t in raw if t.shape[-1] == 1), default=0.0)
+            if thumb is None:
+                mean_luma, thumb = compute_fast_luma_and_thumb(bgr_image)
+            reason = retry_controller.evaluate(
+                dets,
+                raw_max,
+                conf_thresh=conf_thresh,
+                uncertain_thresh=uncertain_thresh,
+                mean_luma=mean_luma,
+                thumb=thumb,
+                luma_thresh=low_light_luma_thresh,
+            )
+            if reason is not None:
+                raw2 = self.detector_manager.infer_secondary_raw(nchw_f32)
+                if raw2 is not None:
+                    retry_attempted = True
+                    retry_reason = reason
+                    sec_conf = max(0.35, min(conf_thresh, 0.45))
+                    dets2 = remap_detections(
+                        decode_scrfd_outputs(raw2, actual_size, conf_threshold=sec_conf, nms_threshold=nms_thresh),
+                        lb,
+                    )
+                    prev_max = max((float(d.score) for d in dets), default=0.0)
+                    new_max = max((float(d.score) for d in dets2), default=0.0)
+                    if (len(dets) == 0 and len(dets2) > 0) or (len(dets2) > 0 and new_max > prev_max + 0.05):
+                        dets = dets2
+                        retry_helped = True
+            retry_controller.observe_final_detections(dets)
+
+        meta = {
+            **meta,
+            "clahe_applied": apply_clahe,
+            "retry_attempted": retry_attempted,
+            "retry_helped": retry_helped,
+            "retry_reason": retry_reason,
+        }
         det_ms = (time.perf_counter() - t0) * 1000.0
         return dets, meta, det_ms
 
@@ -611,12 +918,18 @@ class RecognitionPipeline:
         *,
         tracker: PerTrackTemporalMemory | None = None,
         live_embed_cadence: int = 1,
+        retry_controller: BoundedRetryController | None = None,
     ) -> FrameAnalysis:
         t_start = time.perf_counter()
         dets, meta, det_ms = self.detect_faces(
             bgr_image,
             conf_thresh=settings.det_conf_thresh,
             nms_thresh=settings.nms_thresh,
+            uncertain_thresh=settings.uncertain_det_thresh,
+            gated_low_light_clahe=settings.gated_low_light_clahe,
+            low_light_luma_thresh=settings.low_light_luma_thresh,
+            enable_bounded_retry=settings.enable_bounded_retry,
+            retry_controller=retry_controller,
         )
 
         # (tid, instab, is_new, is_reacquired, is_crossing)
@@ -733,6 +1046,11 @@ class RecognitionPipeline:
             total_ms=total_ms,
             arcface_calls=arcface_calls,
             input_size=meta.get("input_size", DEFAULT_INPUT_SIZE),
+            detector_model=str(meta.get("detector_model", MODEL_SCRFD_500M)),
+            clahe_applied=bool(meta.get("clahe_applied", False)),
+            retry_attempted=bool(meta.get("retry_attempted", False)),
+            retry_helped=bool(meta.get("retry_helped", False)),
+            retry_reason=meta.get("retry_reason"),
         )
 
 

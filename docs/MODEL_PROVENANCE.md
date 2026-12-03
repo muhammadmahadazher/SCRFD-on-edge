@@ -11,11 +11,19 @@ Pretrained weights, compiled `.rknn`/`.onnx` models, runtime `.so` binaries, cal
 | `buffalo_sc.zip` | `deepinsight/insightface` release `v0.7` (`https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip`) | 16.1 MiB | `57d31b56b6ffa911c8a73cfc1707c73cab76efe7f13b675a05223bf42de47c72` |
 | `det_500m.onnx` (raw dynamic) | Extracted from `buffalo_sc.zip` (SCRFD-500M with 5 landmarks) | 2,524,817 B | `5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a` |
 | `scrfd_500m_bnkps_640x640.onnx` | Fixed static input `[1, 3, 640, 640]` exported by `scripts/convert_scrfd_rknn.py` (shared input for ONNX CPU ref, INT8, and FP16) | 2,524,817 B | `98cb7b00f99874543cde21b4f63a960b4d2f63bbfa7f68cc36381de817e93673` |
+| `scrfd_500m_bnkps_640x384.onnx` | Fixed static `[1, 3, 384, 640]` exported from `det_500m.onnx` via `scripts/export_scrfd_shape.py` | 2,525,799 B | `516acaeb64bc820660cc7d1c2df4dda3f1bc9915b8dbd507b6672e3fb424f3ff` |
 | `scrfd_500m_bnkps_int8_rk3588.rknn` | Exported with `rknn-toolkit2==2.3.2` (ARM64) for `rk3588` | 1,408,382 B | `46020eaa0e05ec03855909e6fe03b41d3178652b78dd0a3f08b2e6a24ca2d529` |
 | `scrfd_500m_bnkps_fp16_rk3588.rknn` | Exported with `rknn-toolkit2==2.3.2` (ARM64) for `rk3588` | 2,160,124 B | `9d66d38180b3c32cce7e9a2a8f6bc90ef968ee00651bb126b032096ea3ab7683` |
+| `det_2.5g.onnx` (raw dynamic) | Extracted from `deepinsight/insightface` `v0.7` `buffalo_m.zip` (`https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_m.zip`, CRC32 `e0f35cc4`, SCRFD-2.5G with 5 landmarks) | 3,292,009 B | `041f73f47371333d1d17a6fee6c8ab4e6aecabefe398ff32cca4e2d5eaee0af9` |
+| `scrfd_2.5g_bnkps_640x384.onnx` | Fixed static `[1, 3, 384, 640]` exported from `det_2.5g.onnx` via `scripts/export_scrfd_shape.py` | 3,292,998 B | `d7f383031e215500b34e55e77f36af0b834f605cb96d89635bb1eabea026f147` |
+| `scrfd_2.5g_bnkps_640x640.onnx` | Fixed static `[1, 3, 640, 640]` exported from `det_2.5g.onnx` via `scripts/export_scrfd_shape.py` | 3,293,014 B | `4e21e0c39adb37ed06085826d65d401e210036e2c3060a863c6cacc62b9ee36b` |
+| `det_10g.onnx` (raw dynamic) | Extracted from `deepinsight/insightface` `v0.7` `buffalo_l.zip` (`https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip`, CRC32 `df529b9e`, SCRFD-10G with 5 landmarks) | 16,923,827 B | `5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91` |
+| `scrfd_10g_bnkps_640x384.onnx` | Fixed static `[1, 3, 384, 640]` exported from `det_10g.onnx` via `scripts/export_scrfd_shape.py` | 16,924,841 B | `e6ad118f0acf68d2782c0dab065148036d6e627ff123341fc564af84909945ec` |
+| `scrfd_10g_bnkps_640x640.onnx` | Fixed static `[1, 3, 640, 640]` exported from `det_10g.onnx` via `scripts/export_scrfd_shape.py` | 16,924,857 B | `60c655f5829ced8c4f87ec38c4a0bb065ca03ee9baccae7ea894cdc4fa93767e` |
 | `w600k_mbf.onnx` (ArcFace MobileFaceNet) | Extracted from the same `buffalo_sc.zip` (`v0.7`), no re-download | 13,616,099 B | `9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f` |
+| `w600k_r50.onnx` (ArcFace ResNet-50) | Extracted from `deepinsight/insightface` `v0.7` `buffalo_l.zip` (`https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip`, CRC32 `707f504c`) | 174,383,860 B | `4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43` |
 
-> **License notice:** Upstream InsightFace models in `buffalo_sc.zip` are distributed by InsightFace for non-commercial research purposes; verify license terms before redistribution and supply model files locally rather than committing them to Git.
+> **License notice:** Upstream InsightFace models in `buffalo_sc.zip`, `buffalo_m.zip`, and `buffalo_l.zip` (`v0.7`) are distributed by InsightFace for non-commercial research purposes; verify license terms before redistribution and supply model files locally rather than committing them to Git.
 
 ---
 

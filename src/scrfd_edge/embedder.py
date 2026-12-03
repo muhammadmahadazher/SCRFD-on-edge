@@ -45,10 +45,14 @@ def preprocess_aligned_face(
     if aligned_bgr.shape[1] != in_w or aligned_bgr.shape[0] != in_h:
         aligned_bgr = cv2.resize(aligned_bgr, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
 
-    rgb = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2RGB)
-    blob = (rgb.astype(np.float32) - EMBED_NORM_MEAN) / EMBED_NORM_STD
-    blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...]
-    return np.ascontiguousarray(blob, dtype=np.float32)
+    return cv2.dnn.blobFromImage(
+        aligned_bgr,
+        scalefactor=1.0 / EMBED_NORM_STD,
+        size=(in_w, in_h),
+        mean=(EMBED_NORM_MEAN, EMBED_NORM_MEAN, EMBED_NORM_MEAN),
+        swapRB=True,
+        crop=False,
+    )
 
 
 def l2_normalize(vector: np.ndarray, eps: float = 1e-12) -> np.ndarray:

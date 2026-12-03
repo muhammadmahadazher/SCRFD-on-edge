@@ -27,8 +27,10 @@ from .gallery_store import ManagedGalleryStore
 from .network import validate_lan_camera_url
 from .pipeline import (
     BACKEND_CPU_ONNX,
+    MODEL_SCRFD_500M,
     PRESETS,
     VALID_BACKENDS,
+    VALID_DETECTOR_MODELS,
     VALID_INPUT_SIZES,
     FallbackDetectorManager,
     PerTrackTemporalMemory,
@@ -75,6 +77,7 @@ class CameraUpdateRequest(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     detector_backend: str | None = None
+    detector_model: str | None = None
     detector_input_size: str | None = None
     live_embed_cadence: int | None = Field(default=None, ge=1, le=15)
     preset: str | None = None
@@ -82,6 +85,9 @@ class SettingsUpdateRequest(BaseModel):
     match_thresh: float | None = Field(default=None, ge=0.05, le=0.99)
     uncertain_det_thresh: float | None = Field(default=None, ge=0.05, le=0.99)
     nms_thresh: float | None = Field(default=None, ge=0.05, le=0.95)
+    gated_low_light_clahe: bool | None = None
+    low_light_luma_thresh: float | None = Field(default=None, ge=10.0, le=180.0)
+    enable_bounded_retry: bool | None = None
     event_cooldown_s: float | None = Field(default=None, ge=0.0, le=3600.0)
     store_snapshots: bool | None = None
     snapshot_retention_days: int | None = Field(default=None, ge=0, le=365)
@@ -167,6 +173,7 @@ def create_app(
             ncnn_param_path=models_path / "scrfd_500m_bnkps_640x640.ncnn.param",
             ncnn_bin_path=models_path / "scrfd_500m_bnkps_640x640.ncnn.bin",
             preferred_backend=init_settings.detector_backend or BACKEND_CPU_ONNX,
+            detector_model=init_settings.detector_model or MODEL_SCRFD_500M,
             input_size=init_settings.detector_input_size or "640x384",
         )
 
@@ -314,6 +321,7 @@ def create_app(
             "settings": db.get_settings_dict(),
             "presets": PRESETS,
             "available_backends": list(VALID_BACKENDS),
+            "available_models": list(VALID_DETECTOR_MODELS),
             "detector": detector_manager.status(),
         }
 
@@ -326,19 +334,37 @@ def create_app(
             if preset_name not in PRESETS:
                 raise HTTPException(status_code=400, detail=f"Unknown preset {preset_name!r}.")
             # Apply preset defaults unless explicitly overridden in same request
-            for k in ("det_conf_thresh", "match_thresh", "uncertain_det_thresh"):
-                updates.setdefault(k, PRESETS[preset_name][k])
+            for k in (
+                "detector_model",
+                "det_conf_thresh",
+                "match_thresh",
+                "uncertain_det_thresh",
+                "gated_low_light_clahe",
+                "enable_bounded_retry",
+            ):
+                if k in PRESETS[preset_name]:
+                    updates.setdefault(k, PRESETS[preset_name][k])
         if "detector_input_size" in updates and updates["detector_input_size"] not in VALID_INPUT_SIZES:
             raise HTTPException(status_code=400, detail=f"Invalid detector_input_size {updates['detector_input_size']!r}.")
+        if "detector_model" in updates and updates["detector_model"] not in VALID_DETECTOR_MODELS:
+            raise HTTPException(status_code=400, detail=f"Invalid detector_model {updates['detector_model']!r}.")
         if "detector_backend" in updates:
             req_backend = updates["detector_backend"]
             if req_backend not in VALID_BACKENDS:
                 raise HTTPException(status_code=400, detail=f"Invalid detector_backend {req_backend!r}.")
-            detector_manager.set_preferred_backend(req_backend, input_size=updates.get("detector_input_size"))
-        elif "detector_input_size" in updates:
-            detector_manager.set_input_size(updates["detector_input_size"])
+            detector_manager.set_preferred_backend(
+                req_backend,
+                input_size=updates.get("detector_input_size"),
+                detector_model=updates.get("detector_model"),
+            )
+        elif "detector_input_size" in updates or "detector_model" in updates:
+            if "detector_input_size" in updates:
+                detector_manager.set_input_size(updates["detector_input_size"])
+            if "detector_model" in updates:
+                detector_manager.set_detector_model(updates["detector_model"])
 
         new_settings = db.update_settings(updates)
+        camera_worker.invalidate_settings_cache()
         if "snapshot_retention_days" in updates or "max_snapshots" in updates:
             removed = db.prune_snapshots(
                 retention_days=int(new_settings["snapshot_retention_days"]),

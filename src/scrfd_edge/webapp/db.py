@@ -12,16 +12,20 @@ from typing import Any
 import numpy as np
 
 from .network import redact_url
-from .pipeline import BACKEND_CPU_ONNX, PRESET_STANDARD, PipelineSettings
+from .pipeline import BACKEND_CPU_ONNX, MODEL_SCRFD_500M, PRESET_STANDARD, PipelineSettings
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "detector_backend": BACKEND_CPU_ONNX,
+    "detector_model": MODEL_SCRFD_500M,
     "detector_input_size": "640x384",
     "live_embed_cadence": 3,
-    "det_conf_thresh": 0.50,
+    "det_conf_thresh": 0.45,
     "match_thresh": 0.45,
     "uncertain_det_thresh": 0.50,
     "nms_thresh": 0.40,
+    "gated_low_light_clahe": True,
+    "low_light_luma_thresh": 65.0,
+    "enable_bounded_retry": True,
     "preset": PRESET_STANDARD,
     "event_cooldown_s": 15.0,
     "store_snapshots": False,
@@ -252,12 +256,16 @@ class Database:
         d = self.get_settings_dict()
         return PipelineSettings(
             detector_backend=str(d["detector_backend"]),
+            detector_model=str(d.get("detector_model", MODEL_SCRFD_500M)),
             detector_input_size=str(d.get("detector_input_size", "640x384")),
             live_embed_cadence=int(d.get("live_embed_cadence", 3)),
             det_conf_thresh=float(d["det_conf_thresh"]),
             match_thresh=float(d["match_thresh"]),
             uncertain_det_thresh=float(d["uncertain_det_thresh"]),
             nms_thresh=float(d["nms_thresh"]),
+            gated_low_light_clahe=bool(d.get("gated_low_light_clahe", True)),
+            low_light_luma_thresh=float(d.get("low_light_luma_thresh", 65.0)),
+            enable_bounded_retry=bool(d.get("enable_bounded_retry", True)),
             preset=str(d["preset"]),
             event_cooldown_s=float(d["event_cooldown_s"]),
             store_snapshots=bool(d["store_snapshots"]),

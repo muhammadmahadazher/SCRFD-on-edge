@@ -67,6 +67,7 @@ class OnnxCpuBackend:
         self.model_path = str(Path(model_path).resolve())
         self.precision = "onnx"
         self.backend_name = "onnxruntime-cpu"
+        self.needs_rgb_uint8 = False
         sess_opts = ort.SessionOptions()
         if intra_op_num_threads is not None and intra_op_num_threads > 0:
             sess_opts.intra_op_num_threads = int(intra_op_num_threads)
@@ -154,6 +155,7 @@ class NcnnVulkanBackend:
             self.bin_path = str(bin_file)
             self.precision = p
             self.backend_name = f"ncnn-vulkan-{p}"
+            self.needs_rgb_uint8 = False
             self._net = net
 
             layers = net.layers()

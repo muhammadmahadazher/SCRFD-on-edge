@@ -18,7 +18,9 @@ import numpy as np
 from .db import Database
 from .network import redact_url
 from .pipeline import (
+    BoundedRetryController,
     PerTrackTemporalMemory,
+    PipelineSettings,
     RecognitionPipeline,
     draw_frame_analysis,
 )
@@ -192,9 +194,15 @@ class LiveCameraWorker:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._frame_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1)
+        self._preview_queue: queue.Queue[tuple[np.ndarray, Any, str]] = queue.Queue(maxsize=1)
         self._capture_thread: threading.Thread | None = None
         self._process_thread: threading.Thread | None = None
+        self._preview_thread: threading.Thread | None = None
         self._tracker = PerTrackTemporalMemory()
+        self._retry_controller = BoundedRetryController()
+        self._cached_settings: PipelineSettings | None = None
+        self._settings_fetched_at: float = 0.0
+        self._settings_ttl_s: float = 0.25
 
         self._camera_id: int | None = None
         self._camera_name: str | None = None
@@ -208,6 +216,9 @@ class LiveCameraWorker:
         self._frames_displayed: int = 0
         self._dropped_frames: int = 0
         self._arcface_calls_total: int = 0
+        self._retry_attempts: int = 0
+        self._retry_helped: int = 0
+        self._clahe_frames: int = 0
         self._capture_timestamps: deque[float] = deque(maxlen=120)
         self._fps_timestamps: deque[float] = deque(maxlen=120)
         self._display_timestamps: deque[float] = deque(maxlen=120)
@@ -233,7 +244,15 @@ class LiveCameraWorker:
                     self._frame_queue.get_nowait()
                 except queue.Empty:
                     break
+            while not self._preview_queue.empty():
+                try:
+                    self._preview_queue.get_nowait()
+                except queue.Empty:
+                    break
             self._tracker.reset()
+            self._retry_controller.reset()
+            self._cached_settings = None
+            self._settings_fetched_at = 0.0
             self._camera_id = int(camera["id"])
             self._camera_name = str(camera["name"])
             self._camera_url = str(camera["url"])
@@ -245,6 +264,9 @@ class LiveCameraWorker:
             self._frames_displayed = 0
             self._dropped_frames = 0
             self._arcface_calls_total = 0
+            self._retry_attempts = 0
+            self._retry_helped = 0
+            self._clahe_frames = 0
             self._capture_timestamps.clear()
             self._fps_timestamps.clear()
             self._display_timestamps.clear()
@@ -265,8 +287,12 @@ class LiveCameraWorker:
             self._process_thread = threading.Thread(
                 target=self._process_loop, name="scrfd-cam-infer", daemon=True
             )
+            self._preview_thread = threading.Thread(
+                target=self._preview_loop, name="scrfd-cam-preview", daemon=True
+            )
             self._capture_thread.start()
             self._process_thread.start()
+            self._preview_thread.start()
             return self.status()
 
     def stop(self) -> dict[str, Any]:
@@ -274,12 +300,16 @@ class LiveCameraWorker:
             self._stop_event.set()
             cap_t = self._capture_thread
             proc_t = self._process_thread
+            prev_t = self._preview_thread
             self._capture_thread = None
             self._process_thread = None
+            self._preview_thread = None
         if cap_t is not None and cap_t.is_alive():
             cap_t.join(timeout=3.0)
         if proc_t is not None and proc_t.is_alive():
             proc_t.join(timeout=3.0)
+        if prev_t is not None and prev_t.is_alive():
+            prev_t.join(timeout=3.0)
         with self._lock:
             self._status = "disconnected"
             self._camera_id = None
@@ -346,6 +376,55 @@ class LiveCameraWorker:
                     except Exception:
                         pass
 
+    def invalidate_settings_cache(self) -> None:
+        with self._lock:
+            self._cached_settings = None
+            self._settings_fetched_at = 0.0
+
+    def _get_cached_settings(self) -> PipelineSettings:
+        now = time.perf_counter()
+        with self._lock:
+            if self._cached_settings is not None and (now - self._settings_fetched_at) < self._settings_ttl_s:
+                return self._cached_settings
+        fresh = self.db.get_pipeline_settings()
+        with self._lock:
+            self._cached_settings = fresh
+            self._settings_fetched_at = now
+        return fresh
+
+    def _enqueue_preview(self, frame: np.ndarray, analysis: Any, header: str) -> None:
+        """Non-blocking latest-frame handoff to the preview JPEG encoder thread."""
+        if self._preview_queue.full():
+            try:
+                self._preview_queue.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            self._preview_queue.put_nowait((frame, analysis, header))
+        except queue.Full:
+            pass
+
+    def _preview_loop(self) -> None:
+        """Dedicated preview annotation + JPEG encoding thread (~5.9ms off the inference critical path)."""
+        while not self._stop_event.is_set() or not self._preview_queue.empty():
+            try:
+                frame, analysis, header = self._preview_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                annotated = draw_frame_analysis(frame, analysis, header_text=header)
+                ok_enc, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok_enc:
+                    with self._frame_cond:
+                        self._latest_annotated_jpeg = buf.tobytes()
+                        self._frame_seq += 1
+                        self._frame_cond.notify_all()
+                    with self._lock:
+                        self._frames_displayed += 1
+                        self._display_timestamps.append(time.perf_counter())
+            except Exception:
+                pass
+
     def _process_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -354,18 +433,25 @@ class LiveCameraWorker:
                 continue
 
             try:
-                settings = self.db.get_pipeline_settings()
+                settings = self._get_cached_settings()
                 analysis = self.pipeline.analyze_frame(
                     frame,
                     settings,
                     tracker=self._tracker,
                     live_embed_cadence=settings.live_embed_cadence,
+                    retry_controller=self._retry_controller,
                 )
                 now_mono = time.perf_counter()
 
                 with self._lock:
                     self._frames_processed += 1
                     self._arcface_calls_total += int(analysis.arcface_calls)
+                    if analysis.retry_attempted:
+                        self._retry_attempts += 1
+                    if analysis.retry_helped:
+                        self._retry_helped += 1
+                    if analysis.clahe_applied:
+                        self._clahe_frames += 1
                     self._fps_timestamps.append(now_mono)
                     self._arcface_events.append((now_mono, int(analysis.arcface_calls)))
                     self._total_latencies_ms.append(float(analysis.total_ms))
@@ -378,22 +464,14 @@ class LiveCameraWorker:
                     self._latest_faces = [f.to_dict() for f in analysis.faces]
 
                 header = (
-                    f"{cam_name} | {analysis.backend_used} [{analysis.precision_used}] | "
+                    f"{cam_name} | {analysis.detector_model} {analysis.backend_used} [{analysis.precision_used}] | "
                     f"{fps:.1f} FPS ({analysis.total_ms:.0f}ms)"
                 )
-                annotated = draw_frame_analysis(frame, analysis, header_text=header)
-                ok_enc, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                if ok_enc:
-                    with self._frame_cond:
-                        self._latest_annotated_jpeg = buf.tobytes()
-                        self._frame_seq += 1
-                        self._frame_cond.notify_all()
-                    with self._lock:
-                        self._frames_displayed += 1
-                        self._display_timestamps.append(time.perf_counter())
+                self._enqueue_preview(frame, analysis, header)
 
                 # Per-track cooldown-gated event logging: count ONLY fresh embeddings as confirmation evidence
                 now_wall = time.time()
+                annotated_for_snap: np.ndarray | None = None
                 for face in analysis.faces:
                     if not face.embedding_fresh:
                         continue
@@ -402,10 +480,12 @@ class LiveCameraWorker:
                     if self._tracker.should_emit_alert(tid, alert_key, now_wall, settings.event_cooldown_s):
                         snap_path: str | None = None
                         if settings.store_snapshots:
+                            if annotated_for_snap is None:
+                                annotated_for_snap = draw_frame_analysis(frame, analysis, header_text=header)
                             snap_path = save_opt_in_snapshot(
                                 self.db,
                                 self.snapshots_dir,
-                                annotated,
+                                annotated_for_snap,
                                 prefix=f"live_cam{cam_id or 0}",
                                 retention_days=settings.snapshot_retention_days,
                                 max_snapshots=settings.max_snapshots,
@@ -496,6 +576,9 @@ class LiveCameraWorker:
             self._frames_displayed = 0
             self._dropped_frames = 0
             self._arcface_calls_total = 0
+            self._retry_attempts = 0
+            self._retry_helped = 0
+            self._clahe_frames = 0
             self._capture_timestamps.clear()
             self._fps_timestamps.clear()
             self._display_timestamps.clear()
@@ -514,6 +597,10 @@ class LiveCameraWorker:
             disp_fps = round(self._compute_rate_locked(self._display_timestamps), 2)
             arc_rate = round(self._compute_arcface_rate_locked(), 2)
             drop_pct = round(100.0 * self._dropped_frames / max(1, self._frames_captured), 2)
+            retry_rate_pct = round(100.0 * self._retry_attempts / max(1, self._frames_processed), 2)
+            retry_help_pct = (
+                round(100.0 * self._retry_helped / max(1, self._retry_attempts), 2) if self._retry_attempts else 0.0
+            )
             return {
                 "status": self._status,
                 "camera_id": self._camera_id,
@@ -527,6 +614,11 @@ class LiveCameraWorker:
                 "scrfd_passes_per_sec": proc_fps,
                 "arcface_calls_per_sec": arc_rate,
                 "arcface_calls_total": self._arcface_calls_total,
+                "retry_attempts": self._retry_attempts,
+                "retry_helped": self._retry_helped,
+                "retry_rate_pct": retry_rate_pct,
+                "retry_help_rate_pct": retry_help_pct,
+                "clahe_frames": self._clahe_frames,
                 "processing_median_ms": round(float(np.median(tot)), 2) if tot else None,
                 "processing_p95_ms": round(float(np.percentile(tot, 95)), 2) if tot else None,
                 "detect_median_ms": round(float(np.median(det)), 2) if det else None,
