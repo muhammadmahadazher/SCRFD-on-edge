@@ -17,10 +17,29 @@ dependencies = [
 [project.optional-dependencies]
 onnx = ["onnxruntime>=1.17"]
 faiss = ["faiss-cpu>=1.8"]
-dev = ["pytest>=8.0", "faiss-cpu>=1.8"]
+vulkan = ["ncnn>=1.0"]
+webapp = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "python-multipart>=0.0.9",
+    "argon2-cffi>=23.1",
+    "faiss-cpu>=1.8",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "faiss-cpu>=1.8",
+    "fastapi>=0.115",
+    "python-multipart>=0.0.9",
+    "argon2-cffi>=23.1",
+]
 
 [project.scripts]
 scrfd-edge = "scrfd_edge.cli:main"
+scrfd-webapp = "scrfd_edge.webapp.cli:main"
+
+[tool.setuptools.package-data]
+"scrfd_edge.webapp" = ["static/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

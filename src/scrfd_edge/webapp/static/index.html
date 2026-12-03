@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SCRFD-on-Edge | Entry Monitoring &amp; Voluntary Attendance</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="login-view" class="login-container hidden">
+    <div class="login-card">
+      <h1>SCRFD-on-Edge</h1>
+      <p class="subtitle">Local Staffed Entry Monitoring &amp; Voluntary Attendance</p>
+      <div id="bootstrap-notice" class="banner banner-warn hidden">
+        No local admin user exists yet. Run <code>python scripts/run_webapp.py bootstrap-admin --username admin</code> on the Orange Pi shell first.
+      </div>
+      <form id="login-form">
+        <label>Username <input type="text" id="login-username" required autocomplete="username" /></label>
+        <label>Password <input type="password" id="login-password" required autocomplete="current-password" /></label>
+        <button type="submit" class="btn btn-primary">Sign In</button>
+        <div id="login-error" class="error-text"></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <strong>SCRFD-on-Edge</strong>
+        <span id="backend-pill" class="pill">Loading backend...</span>
+      </div>
+      <div class="topbar-right">
+        <span id="user-badge" class="pill pill-role"></span>
+        <button id="logout-btn" class="btn btn-ghost">Sign Out</button>
+      </div>
+    </header>
+
+    <div id="fallback-banner" class="banner banner-warn hidden"></div>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="live">Live Monitor</button>
+      <button class="tab" data-tab="media">Photos &amp; Clips</button>
+      <button class="tab" data-tab="events">Event History</button>
+      <button class="tab" data-tab="people">People &amp; Enrollment</button>
+      <button class="tab admin-only" data-tab="settings">Cameras &amp; Settings</button>
+    </nav>
+
+    <main class="content">
+      <!-- LIVE MONITOR -->
+      <section id="tab-live" class="tab-panel active">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Live Camera Feed</h2>
+              <span id="live-status-pill" class="pill">disconnected</span>
+            </div>
+            <div class="stream-frame">
+              <img id="live-stream-img" alt="Live camera annotated stream" class="hidden" />
+              <div id="live-placeholder" class="placeholder">No active camera stream. An admin can start a configured LAN camera below.</div>
+            </div>
+            <div class="metrics-row">
+              <div><small>Processed FPS</small><strong id="live-fps">0.0</strong></div>
+              <div><small>Backend / Precision</small><strong id="live-backend">-</strong></div>
+              <div><small>Dropped</small><strong id="live-dropped">0</strong></div>
+              <div><small>Reconnects</small><strong id="live-reconnects">0</strong></div>
+            </div>
+            <div id="live-error" class="error-text"></div>
+          </div>
+
+          <div class="card">
+            <h2>Live Controls &amp; Detections</h2>
+            <div class="admin-only control-row">
+              <select id="quick-camera-select"></select>
+              <button id="quick-start-cam" class="btn btn-primary">Start Feed</button>
+              <button id="quick-stop-cam" class="btn btn-danger">Stop Feed</button>
+            </div>
+            <h3>Current Frame Faces</h3>
+            <div id="live-faces-list" class="list-box"><p class="muted">Waiting for frames...</p></div>
+            <h3>Gallery Summary</h3>
+            <p id="gallery-summary" class="muted">-</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- PHOTOS & CLIPS -->
+      <section id="tab-media" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h2>Analyze Photo</h2>
+            <form id="photo-form">
+              <label>Photo (JPG/PNG) <input type="file" id="photo-file" accept="image/*" required /></label>
+              <button type="submit" class="btn btn-primary">Analyze Photo</button>
+            </form>
+            <div id="photo-result" class="result-box"></div>
+          </div>
+
+          <div class="card">
+            <h2>Analyze Recorded Clip</h2>
+            <form id="video-form">
+              <label>Video Clip (MP4/MKV) <input type="file" id="video-file" accept="video/*" required /></label>
+              <label>Frame Sampling (1 = every frame offline)
+                <input type="number" id="video-frame-step" min="1" max="60" value="1" />
+              </label>
+              <button type="submit" class="btn btn-primary">Analyze Clip</button>
+            </form>
+            <div id="video-result" class="result-box"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- EVENT HISTORY -->
+      <section id="tab-events" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h2>Event History</h2>
+            <button id="refresh-events-btn" class="btn btn-ghost">Refresh</button>
+          </div>
+          <div class="filter-bar">
+            <select id="filter-source">
+              <option value="">All Sources</option>
+              <option value="live_camera">Live Camera</option>
+              <option value="photo">Photo</option>
+              <option value="video_clip">Recorded Clip</option>
+            </select>
+            <select id="filter-outcome">
+              <option value="">All Outcomes</option>
+              <option value="match">Match</option>
+              <option value="unknown">Unknown</option>
+              <option value="no_face">No Face</option>
+            </select>
+            <select id="filter-review">
+              <option value="">All Review States</option>
+              <option value="pending">Pending</option>
+              <option value="confirmed">Confirmed</option>
+              <option value="dismissed">Dismissed</option>
+            </select>
+            <input type="datetime-local" id="filter-start" title="Start time (UTC)" />
+            <input type="datetime-local" id="filter-end" title="End time (UTC)" />
+            <button id="apply-filters-btn" class="btn btn-primary">Apply</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Source</th>
+                  <th>Identity</th>
+                  <th>Scores</th>
+                  <th>Backend</th>
+                  <th>Review</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="events-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- PEOPLE & ENROLLMENT -->
+      <section id="tab-people" class="tab-panel">
+        <div class="grid-2">
+          <div class="card admin-only">
+            <h2>Enroll Person</h2>
+            <form id="create-person-form">
+              <label>Full Name <input type="text" id="person-name" required /></label>
+              <label>Notes (optional) <input type="text" id="person-notes" /></label>
+              <button type="submit" class="btn btn-primary">Create Person</button>
+            </form>
+            <hr />
+            <h3>Preview &amp; Add Face Samples</h3>
+            <label>Select Person <select id="enroll-person-select"></select></label>
+            <label>Images (single face per image; multiple files supported)
+              <input type="file" id="enroll-files" accept="image/*" multiple />
+            </label>
+            <div class="control-row">
+              <button id="enroll-preview-btn" class="btn btn-ghost">Preview First Image</button>
+              <button id="enroll-preview-cam-btn" class="btn btn-ghost">Preview Live Camera</button>
+              <button id="enroll-save-files-btn" class="btn btn-primary">Save Uploaded Samples</button>
+              <button id="enroll-save-cam-btn" class="btn btn-primary">Capture &amp; Save Live</button>
+            </div>
+            <div id="enroll-feedback" class="result-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Enrolled People</h2>
+              <button id="refresh-people-btn" class="btn btn-ghost">Refresh</button>
+            </div>
+            <div id="people-list" class="list-box"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CAMERAS & SETTINGS (ADMIN) -->
+      <section id="tab-settings" class="tab-panel admin-only">
+        <div class="grid-2">
+          <div class="card">
+            <h2>LAN Camera Sources</h2>
+            <p class="muted">Only admin-configured private LAN endpoints are allowed (e.g. Honor X9D IP Webcam <code>http://192.168.x.x:8080/video</code> or <code>/shot.jpg</code>, or LAN RTSP).</p>
+            <form id="camera-form">
+              <label>Camera Name <input type="text" id="cam-name" placeholder="Entry Honor X9D" required /></label>
+              <label>LAN Stream URL <input type="text" id="cam-url" placeholder="http://192.168.1.50:8080/video" required /></label>
+              <label>Protocol
+                <select id="cam-protocol">
+                  <option value="http_mjpeg">HTTP MJPEG (IP Webcam / DroidCam)</option>
+                  <option value="http_snapshot">HTTP JPEG Snapshot (/shot.jpg)</option>
+                  <option value="rtsp">RTSP</option>
+                </select>
+              </label>
+              <button type="submit" class="btn btn-primary">Add Camera</button>
+            </form>
+            <div id="camera-list" class="list-box"></div>
+          </div>
+
+          <div class="card">
+            <h2>Inference, Thresholds &amp; Privacy</h2>
+            <form id="settings-form">
+              <label>Detector Backend
+                <select id="set-backend">
+                  <option value="mali_vulkan_fp16">Mali-G610 Vulkan FP16 (Default)</option>
+                  <option value="cpu_onnx_fp32">CPU ONNX FP32</option>
+                  <option value="mali_vulkan_fp32">Mali-G610 Vulkan FP32</option>
+                </select>
+              </label>
+              <label>Sensitivity Preset
+                <select id="set-preset">
+                  <option value="standard">Standard (det 0.50 / match 0.45)</option>
+                  <option value="high_sensitivity">High Sensitivity (det 0.28 / conservative match 0.52)</option>
+                </select>
+              </label>
+              <div class="grid-2-tight">
+                <label>Detection Threshold <input type="number" id="set-det-thresh" step="0.01" min="0.05" max="0.99" /></label>
+                <label>Identity Match Threshold <input type="number" id="set-match-thresh" step="0.01" min="0.05" max="0.99" /></label>
+              </div>
+              <div class="grid-2-tight">
+                <label>Event Cooldown (s) <input type="number" id="set-cooldown" step="1" min="0" max="3600" /></label>
+                <label>Max Clip Duration (s) <input type="number" id="set-max-dur" step="5" min="5" max="600" /></label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="set-store-snapshots" /> Store Event Snapshots (opt-in; metadata only by default)
+              </label>
+              <div class="grid-2-tight">
+                <label>Snapshot Retention (days) <input type="number" id="set-ret-days" min="0" max="365" /></label>
+                <label>Max Snapshots <input type="number" id="set-max-snaps" min="0" max="10000" /></label>
+              </div>
+              <button type="submit" class="btn btn-primary">Save Settings</button>
+              <div id="settings-feedback" class="muted"></div>
+            </form>
+
+            <hr />
+            <h3>User Accounts</h3>
+            <form id="user-form">
+              <div class="grid-2-tight">
+                <label>Username <input type="text" id="new-username" required /></label>
+                <label>Role
+                  <select id="new-role">
+                    <option value="operator">Operator</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                </label>
+              </div>
+              <label>Password (min 8 chars) <input type="password" id="new-password" minlength="8" required /></label>
+              <button type="submit" class="btn btn-ghost">Create Account</button>
+            </form>
+            <div id="users-list" class="list-box"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -25,18 +25,30 @@ venv/
 *.tflite
 *.so
 *.whl
+*.param
 models/
 libs/
 vendor/
 
-# Local test outputs, calibration data, private media, and secrets
+# Local test outputs, calibration data, private media, app state, and secrets
 artifacts/
 outputs/
 calibration_data/
 demo_pack/
 gallery/
 enrollment/
-data/private/
+data/
+certs/
+uploads/
+snapshots/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.crt
 *.faiss
 *.npy
 *.npz
