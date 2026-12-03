@@ -34,7 +34,12 @@ artifacts/
 outputs/
 calibration_data/
 demo_pack/
+gallery/
+enrollment/
 data/private/
+*.faiss
+*.npy
+*.npz
 *.jpg
 *.jpeg
 *.png
