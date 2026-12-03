@@ -12,10 +12,10 @@ from typing import Any
 import numpy as np
 
 from .network import redact_url
-from .pipeline import BACKEND_MALI_FP16, PRESET_STANDARD, PipelineSettings
+from .pipeline import BACKEND_CPU_ONNX, PRESET_STANDARD, PipelineSettings
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "detector_backend": BACKEND_MALI_FP16,
+    "detector_backend": BACKEND_CPU_ONNX,
     "det_conf_thresh": 0.50,
     "match_thresh": 0.45,
     "uncertain_det_thresh": 0.50,

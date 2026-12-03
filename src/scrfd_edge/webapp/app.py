@@ -26,7 +26,7 @@ from .db import Database
 from .gallery_store import ManagedGalleryStore
 from .network import validate_lan_camera_url
 from .pipeline import (
-    BACKEND_MALI_FP16,
+    BACKEND_CPU_ONNX,
     PRESETS,
     VALID_BACKENDS,
     FallbackDetectorManager,
@@ -163,11 +163,11 @@ def create_app(
             onnx_det_path=models_path / "scrfd_500m_bnkps_640x640.onnx",
             ncnn_param_path=models_path / "scrfd_500m_bnkps_640x640.ncnn.param",
             ncnn_bin_path=models_path / "scrfd_500m_bnkps_640x640.ncnn.bin",
-            preferred_backend=init_settings.detector_backend or BACKEND_MALI_FP16,
+            preferred_backend=init_settings.detector_backend or BACKEND_CPU_ONNX,
         )
 
     if embedder is None:
-        embedder = ArcFaceOnnxEmbedder(models_path / "w600k_mbf.onnx")
+        embedder = ArcFaceOnnxEmbedder(models_path / "w600k_mbf.onnx", intra_op_num_threads=4)
 
     pipeline = RecognitionPipeline(
         detector_manager=detector_manager,
@@ -578,6 +578,11 @@ def create_app(
     def camera_status(request: Request) -> dict[str, Any]:
         auth.require_role(request, ("admin", "operator"))
         return camera_worker.status()
+
+    @app.post("/api/camera/reset-stats")
+    def camera_reset_stats(request: Request) -> dict[str, Any]:
+        auth.require_role(request, ("admin", "operator"), check_csrf=True)
+        return camera_worker.reset_stats()
 
     @app.get("/api/camera/snapshot")
     def camera_snapshot(request: Request) -> Response:

@@ -49,7 +49,7 @@ def _utc_now_iso() -> str:
 
 @dataclass
 class PipelineSettings:
-    detector_backend: str = BACKEND_MALI_FP16
+    detector_backend: str = BACKEND_CPU_ONNX
     det_conf_thresh: float = 0.50
     match_thresh: float = 0.45
     uncertain_det_thresh: float = 0.50
@@ -205,7 +205,7 @@ class FallbackDetectorManager:
         onnx_det_path: Path,
         ncnn_param_path: Path,
         ncnn_bin_path: Path,
-        preferred_backend: str = BACKEND_MALI_FP16,
+        preferred_backend: str = BACKEND_CPU_ONNX,
         gpu_factory: Callable[[str], SCRFDBackend] | None = None,
         cpu_factory: Callable[[], SCRFDBackend] | None = None,
         cpu_threads: int = 4,

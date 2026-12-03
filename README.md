@@ -201,7 +201,7 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
 
 An isolated local **FastAPI + SQLite** web application runs on the Orange Pi 5 Pro for one active LAN camera plus uploaded photos and recorded clips using the same multi-face recognition pipeline (`SCRFD-500M` → 5-landmark similarity alignment → `ArcFace` CPU ONNX → `FAISS IndexFlatIP`).
 
-- **Default backend:** Mali-G610 MC4 via PanVK + Vulkan-enabled `ncnn` (`mali_vulkan_fp16`), with automatic GPU → CPU (`cpu_onnx_fp32`) fallback and live UI status reporting.
+- **Default backend:** **4-thread CPU ONNX FP32** (`cpu_onnx_fp32`, selected as default after live Honor X9D testing outperformed Mali FP16 across all scenes), with **Mali-G610 MC4 PanVK Vulkan FP16/FP32** (`mali_vulkan_fp16`, `mali_vulkan_fp32`) selectable in Settings and automatic GPU → CPU fallback with live UI status reporting.
 - **Independent thresholds & presets:** Separate face detection (`det_conf_thresh`) and identity confirmation (`match_thresh`) thresholds, including a **High Sensitivity** preset (`0.28` detect / conservative `0.52` match) that surfaces uncertain faces while keeping confirmation conservative.
 - **Security & privacy:** Argon2id password hashing, expiring server-side sessions, CSRF headers on all state-changing routes, `admin` vs `operator` RBAC, self-signed LAN HTTPS (`openssl`), admin-configured private LAN-only camera endpoints (credentials masked in API/logs), metadata-only events by default with opt-in retention-bounded snapshots, and local-only storage (`data/`, `models/`, `certs/`, `*.db`, `*.faiss`) excluded from Git and Drive sync.
 

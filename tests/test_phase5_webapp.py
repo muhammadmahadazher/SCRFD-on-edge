@@ -477,7 +477,11 @@ def test_lan_url_policy_stream_disconnect_reconnect_and_gpu_fallback(tmp_path: P
         assert st["actual_backend"] == "onnxruntime-cpu"
         assert "Simulated Vulkan device lost" in (st["fallback_reason"] or "")
 
-        # Snapshot endpoint returns annotated JPEG
+        # Snapshot endpoint returns annotated JPEG & live status exposes latency stats
+        assert st["processing_median_ms"] is not None
+        assert st["processing_p95_ms"] is not None
+        assert st["frame_resolution"] == "320x320"
+        assert app.state.db.get_settings_dict()["detector_backend"] == BACKEND_CPU_ONNX
         snap = client.get("/api/camera/snapshot")
         assert snap.status_code == 200
         assert snap.headers["content-type"] == "image/jpeg"

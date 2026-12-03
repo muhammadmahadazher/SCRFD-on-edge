@@ -205,7 +205,10 @@ class LiveCameraWorker:
         self._frames_captured: int = 0
         self._frames_processed: int = 0
         self._dropped_frames: int = 0
-        self._fps_timestamps: deque[float] = deque(maxlen=25)
+        self._fps_timestamps: deque[float] = deque(maxlen=60)
+        self._total_latencies_ms: deque[float] = deque(maxlen=500)
+        self._detect_latencies_ms: deque[float] = deque(maxlen=500)
+        self._frame_resolution: str | None = None
         self._last_frame_at: str | None = None
         self._last_error: str | None = None
         self._latest_raw_bgr: np.ndarray | None = None
@@ -235,6 +238,9 @@ class LiveCameraWorker:
             self._frames_processed = 0
             self._dropped_frames = 0
             self._fps_timestamps.clear()
+            self._total_latencies_ms.clear()
+            self._detect_latencies_ms.clear()
+            self._frame_resolution = None
             self._last_frame_at = None
             self._last_error = None
             self._latest_raw_bgr = None
@@ -343,6 +349,9 @@ class LiveCameraWorker:
                 with self._lock:
                     self._frames_processed += 1
                     self._fps_timestamps.append(now_mono)
+                    self._total_latencies_ms.append(float(analysis.total_ms))
+                    self._detect_latencies_ms.append(float(analysis.detect_ms))
+                    self._frame_resolution = f"{frame.shape[1]}x{frame.shape[0]}"
                     self._last_frame_at = _utc_now_iso()
                     fps = self._compute_fps_locked()
                     cam_id = self._camera_id
@@ -435,16 +444,33 @@ class LiveCameraWorker:
                 + b"\r\n"
             )
 
+    def reset_stats(self) -> dict[str, Any]:
+        with self._lock:
+            self._frames_captured = 0
+            self._frames_processed = 0
+            self._dropped_frames = 0
+            self._fps_timestamps.clear()
+            self._total_latencies_ms.clear()
+            self._detect_latencies_ms.clear()
+            return self.status()
+
     def status(self) -> dict[str, Any]:
         det_status = self.pipeline.detector_manager.status()
         with self._lock:
+            tot = list(self._total_latencies_ms)
+            det = list(self._detect_latencies_ms)
             return {
                 "status": self._status,
                 "camera_id": self._camera_id,
                 "camera_name": self._camera_name,
                 "camera_url": redact_url(self._camera_url or ""),
                 "protocol": self._camera_protocol if self._camera_id is not None else None,
+                "frame_resolution": self._frame_resolution,
                 "processed_fps": round(self._compute_fps_locked(), 2),
+                "processing_median_ms": round(float(np.median(tot)), 2) if tot else None,
+                "processing_p95_ms": round(float(np.percentile(tot, 95)), 2) if tot else None,
+                "detect_median_ms": round(float(np.median(det)), 2) if det else None,
+                "detect_p95_ms": round(float(np.percentile(det, 95)), 2) if det else None,
                 "frames_captured": self._frames_captured,
                 "frames_processed": self._frames_processed,
                 "dropped_frames": self._dropped_frames,
