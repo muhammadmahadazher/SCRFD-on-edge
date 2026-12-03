@@ -209,11 +209,13 @@ class FallbackDetectorManager:
         gpu_factory: Callable[[str], SCRFDBackend] | None = None,
         cpu_factory: Callable[[], SCRFDBackend] | None = None,
         cpu_threads: int = 4,
+        cpu_allow_spinning: bool = False,
     ) -> None:
         self._onnx_det_path = Path(onnx_det_path)
         self._ncnn_param_path = Path(ncnn_param_path)
         self._ncnn_bin_path = Path(ncnn_bin_path)
         self._cpu_threads = cpu_threads
+        self._cpu_allow_spinning = cpu_allow_spinning
         self._gpu_factory = gpu_factory or self._default_gpu_factory
         self._cpu_factory = cpu_factory or self._default_cpu_factory
 
@@ -238,7 +240,11 @@ class FallbackDetectorManager:
         )
 
     def _default_cpu_factory(self) -> SCRFDBackend:
-        return OnnxCpuBackend(model_path=self._onnx_det_path, intra_op_num_threads=self._cpu_threads)
+        return OnnxCpuBackend(
+            model_path=self._onnx_det_path,
+            intra_op_num_threads=self._cpu_threads,
+            allow_spinning=self._cpu_allow_spinning,
+        )
 
     def _close_active_locked(self) -> None:
         if self._active_backend is not None:

@@ -77,13 +77,21 @@ def cosine_similarity(emb_a: np.ndarray, emb_b: np.ndarray) -> float:
 class ArcFaceOnnxEmbedder:
     """ONNX Runtime CPU face embedder for InsightFace w600k_mbf.onnx (512-D L2-normalized)."""
 
-    def __init__(self, model_path: str | Path, intra_op_num_threads: int | None = None) -> None:
+    def __init__(
+        self,
+        model_path: str | Path,
+        intra_op_num_threads: int | None = None,
+        allow_spinning: bool | None = None,
+    ) -> None:
         import onnxruntime as ort
 
         self.model_path = str(Path(model_path).resolve())
         sess_opts = ort.SessionOptions()
         if intra_op_num_threads is not None and intra_op_num_threads > 0:
             sess_opts.intra_op_num_threads = int(intra_op_num_threads)
+            sess_opts.inter_op_num_threads = 1
+        if allow_spinning is not None:
+            sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "1" if allow_spinning else "0")
         self._session = ort.InferenceSession(
             self.model_path,
             sess_options=sess_opts,

@@ -167,7 +167,11 @@ def create_app(
         )
 
     if embedder is None:
-        embedder = ArcFaceOnnxEmbedder(models_path / "w600k_mbf.onnx", intra_op_num_threads=4)
+        embedder = ArcFaceOnnxEmbedder(
+            models_path / "w600k_mbf.onnx",
+            intra_op_num_threads=4,
+            allow_spinning=False,
+        )
 
     pipeline = RecognitionPipeline(
         detector_manager=detector_manager,
