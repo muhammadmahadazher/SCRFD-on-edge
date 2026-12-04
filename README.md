@@ -47,8 +47,8 @@ flowchart LR
 | **Phase 2 — Prerecorded Demo Stills (`sample_face.png` / `sample_no_face.png`)** | **PASS** | Both INT8 (`0.8001`) and FP16 (`0.7993`) verified box + 5 landmarks on face sample and `0` detections on control |
 | **Phase 2 — Prerecorded MP4 (`demo_input.mp4`, 288 frames)** | **PASS** | INT8 `20.13 FPS` (`41.18 ms` med / `43.50 ms` p95), FP16 `15.73 FPS` (`57.73 ms` med / `58.04 ms` p95); `96/96` normal, `96/96` dimmed, `0/96` no-face |
 | **Phase 3 — 5-Landmark Alignment & CPU Embeddings (`w600k_mbf.onnx`)** | **PASS** | `sample_face.png` INT8 vs FP16 cosine **`0.9982`**, `sample_no_face.png` `0` embeddings; `demo_input.mp4` paired cosine `0.9951–0.9984` (consistency check); 23 CPU tests passing |
-| **Live Phone Stream Input** | **NOT TESTED** | No smartphone stream URL supplied yet |
-| **Phase 4 — Adaptive INT8→FP16 Retry Policy & Live 1:N FAISS** | **PLANNED** | Landmark-guided uncertainty trigger & live streaming 1:N matching against 512-D CPU FAISS gallery |
+| **Live CPU Web App (`main`)** | **PASS** | FastAPI + SQLite + CPU FAISS 1:N (`640×384`, 4T CPU FP32, cadence `3`, `0.45` WIDER knee, gated CLAHE, bounded `2.5G` retry + `Quality Mode`); `20.17 FPS` physical Honor X9D (PR #5 `df45d4b`) and `19.83 FPS` Phase 6 720p streamed replay (`180s`, HTTPS preview) |
+| **Phase 4 — NPU Adaptive INT8→FP16 Retry Experiment (PR #4)** | **PENDING (PR #4)** | RK3588 NPU INT8→FP16 adaptive-retry experiment and hardware validation gate remain isolated in PR #4 |
 
 ---
 
@@ -196,5 +196,66 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
 ```
 
 ## Contributing
+
+## Local Web App: Staffed Entry Monitoring & Voluntary Attendance (CPU-Only Ready)
+
+An isolated local **FastAPI + SQLite + CPU FAISS** web application runs directly from a fresh checkout on CPU without requiring the RK3588 NPU or `rknnlite`. It supports one active LAN camera plus uploaded photos and recorded clips using the unified multi-face recognition pipeline (`SCRFD` → 5-landmark similarity alignment → `ArcFace` CPU ONNX → `FAISS IndexFlatIP`).
+
+- **Tested Standard preset (default, ~20 FPS):** **4-thread CPU ONNX FP32 with worker spinning disabled** (`cpu_onnx_fp32`: `intra_op_num_threads=4`, `inter_op_num_threads=1`, `session.intra_op.allow_spinning=0` for both SCRFD and ArcFace), **`SCRFD-500M` at `640×384`** (`det_conf_thresh=0.45`, frozen from the WIDER FACE `0.25 FPPI` knee; `match_thresh=0.45`), **live-only per-track ArcFace refresh cadence `3`** (refreshes immediately on new, reacquired, uncertain, crossing, or gallery-changed tracks; offline analysis and enrollment always embed every frame), **detection-canvas-only gated low-light CLAHE** (`mean_luma < 65`, preserving the original 720p source frame for ArcFace alignment), **rate-capped bounded 2nd-pass `SCRFD-2.5G` retry** (`<= 2/10` frames on runtime-only signals), `cv2.dnn.blobFromImage` tensor preprocessing, and an asynchronous latest-frame JPEG preview encoder thread.
+- **Additional presets & backends:** **Quality Mode** (`preset="quality"`, standalone `SCRFD-2.5G` `640×384` @ `0.45` + gated CLAHE), **High Sensitivity** (`0.28` detect / conservative `0.52` match), and optional **Mali-G610 MC4 PanVK Vulkan FP16/FP32** with automatic GPU → CPU fallback.
+- **Security & privacy:** Argon2id password hashing, expiring server-side sessions, CSRF headers on all state-changing routes, `admin` vs `operator` RBAC, self-signed LAN HTTPS (`openssl`), admin-configured private LAN-only camera endpoints (credentials masked in API/logs), metadata-only events by default with opt-in retention-bounded snapshots, and local-only storage (`data/`, `models/`, `certs/`, `*.db`, `*.faiss`) excluded from Git.
+
+### Official WIDER FACE Validation Benchmark (3,226 Images, 4T CPU FP32, Spinning Off)
+
+Measured on the Orange Pi 5 Pro using `scripts/benchmark_widerface.py` (matching official `eval_tools/evaluation.m` ignore rules; weights & datasets kept strictly local, provenance in [docs/MODEL_PROVENANCE.md](docs/MODEL_PROVENANCE.md)):
+
+| Detector & Shape | Infer Med / p95 (ms) | Easy AP | Medium AP | Hard AP | Easy Recall @ 0.05 FPPI | Medium Recall @ 0.05 FPPI | Hard Recall @ 0.05 FPPI | Medium Recall @ 0.25 FPPI (`conf`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **SCRFD 500M `640×384`** (default) | **31.99 / 43.41** | 0.8932 | 0.8601 | 0.6172 | 0.7905 | 0.7060 | 0.3793 | 0.7808 (`0.456`) |
+| **SCRFD 500M `640×640`** (paper ref) | 31.56 / 57.24 | 0.9080 | 0.8829 | 0.6914 | 0.8040 | 0.7332 | 0.4160 | 0.8119 (`0.455`) |
+| **SCRFD 2.5G `640×384`** (Quality Mode / 2nd pass) | **50.49 / 55.75** | **0.9301** | **0.9023** | **0.6993** | **0.8511** | **0.7771** | **0.4410** | **0.8415** (`0.450`) |
+| **SCRFD 2.5G `640×640`** (paper ref) | 84.14 / 94.35 | 0.9376 | 0.9190 | 0.7690 | 0.8565 | 0.7982 | 0.4842 | 0.8652 (`0.448`) |
+| **SCRFD 10G `640×384`** (reference) | 164.56 / 170.62 | **0.9487** | **0.9273** | **0.7676** | **0.8885** | **0.8236** | **0.4838** | **0.8832** (`0.459`) |
+
+### Live Streaming Performance (Orange Pi 5 Pro, 720p Feed + Active HTTPS Preview)
+
+Physical-phone capture and controlled streamed-replay results are reported separately:
+
+| Test Harness & Mode (`1280×720`, `640×384`, 4T CPU FP32, cadence `3`) | Duration | Incoming FPS | Unique Processed FPS | Unique Displayed FPS (HTTPS) | Drop Rate | Total Med / p95 (ms) | Retry Rate | SoC Temp (Med / Peak) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Physical Honor X9D DroidCam** — PR #5 baseline (`df45d4b`, `500M @ 0.50`) | 151.0 s | 20.41 | **20.17** | **20.16** (`3,045` f, `0` err) | 1.17% | 31.6–62.0 ms p95 | 0.0% | 56.4 / 60.1 °C |
+| **Streamed 720p Replay** — Phase 6 Standard (`500M @ 0.45`, CLAHE, bounded `2.5G`) | 180.1 s | 20.01 | **19.83** | **19.84** (`3,572` f, `0` err) | **0.83%** | **30.0 / 83.3 ms** | **0.87%** | **62.8 / 65.6 °C** |
+| **Streamed 720p Replay** — Phase 6 Quality Mode (`SCRFD 2.5G @ 0.45`, CLAHE) | 60.1 s | 20.01 | **14.78** | **14.80** (`889` f, `0` err) | 26.12% | 56.3 / 106.8 ms | 0.0% | 79.5 / 82.2 °C |
+
+*Note: Physical-phone live validation on the consolidated Phase 6 Standard/Quality presets is currently pending; the `20.17 FPS` row reflects the verified PR #5 (`df45d4b`) physical Honor X9D soak, and the `19.83 FPS` / `14.78 FPS` rows reflect the Phase 6 720p `20.01 FPS` local HTTP MJPEG streamed replay through the full HTTPS server.*
+
+### Setup & Launch (Fresh Checkout, CPU-Only — No NPU Required)
+
+```bash
+# 1. Create isolated Python 3.12 virtualenv and install webapp + ONNX CPU + FAISS
+python3.12 -m venv .venv-app
+.venv-app/bin/pip install -e ".[webapp,onnx]"
+
+# 2. Place local models under ./models/ (gitignored; see docs/MODEL_PROVENANCE.md):
+#    - scrfd_500m_bnkps_640x384.onnx (required for default 640x384 Standard preset)
+#    - scrfd_500m_bnkps_640x640.onnx (fallback / square reference)
+#    - scrfd_2.5g_bnkps_640x384.onnx (optional; enables bounded 2nd-pass retry & Quality Mode)
+#    - w600k_mbf.onnx (ArcFace MobileFaceNet CPU embedder)
+
+# 3. Bootstrap the first local admin account (local shell only)
+.venv-app/bin/python scripts/run_webapp.py bootstrap-admin --username admin
+
+# 4. Generate a self-signed LAN HTTPS certificate (auto-generated on serve if omitted)
+.venv-app/bin/python scripts/run_webapp.py generate-cert
+
+# 5. Start the HTTPS server on the LAN (default port 8443)
+.venv-app/bin/python scripts/run_webapp.py serve --host 0.0.0.0 --port 8443
+```
+
+Connect a LAN camera or Android *DroidCam* / *IP Webcam* feed (`http://<phone-lan-ip>:4747/video` or `/shot.jpg`, or LAN RTSP) from **Cameras & Settings → LAN Camera Sources** as an `admin`.
+
+### Pending RK3588 NPU Adaptive-Retry Experiment
+
+The Phase 4 RK3588 NPU INT8→FP16 adaptive-retry experiment (`scripts/run_adaptive_benchmark.py`, `src/scrfd_edge/adaptive.py`) and its hardware validation gate remain isolated in **PR #4** (`feat/phase4-faiss-adaptive-retry`).
 
 See [AGENTS.md](AGENTS.md) for the required PR, CI, and Orange Pi hardware verification workflow.
