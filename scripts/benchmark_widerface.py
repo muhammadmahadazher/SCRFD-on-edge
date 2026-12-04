@@ -22,6 +22,109 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 FPPI_TARGETS = (0.01, 0.05, 0.10, 0.25, 0.50)
 FIXED_THRESHOLDS = (0.50, 0.45, 0.40, 0.35, 0.28)
+OCCLUSION_LABELS = {0: "none", 1: "partial", 2: "heavy"}
+SIZE_BINS = ("small_lt32", "medium_32_96", "large_ge96")
+
+
+def classify_face_size(box_xyxy: np.ndarray) -> str:
+    w = max(0.0, float(box_xyxy[2] - box_xyxy[0]))
+    h = max(0.0, float(box_xyxy[3] - box_xyxy[1]))
+    s = min(w, h)
+    if s < 32.0:
+        return "small_lt32"
+    if s < 96.0:
+        return "medium_32_96"
+    return "large_ge96"
+
+
+def parse_wider_bbx_attributes(bbx_gt_txt: Path) -> dict[str, list[dict[str, int | list[float]]]]:
+    """Parse wider_face_val_bbx_gt.txt for per-face invalid and occlusion (0=none, 1=partial, 2=heavy) flags."""
+    if not bbx_gt_txt.is_file():
+        return {}
+    lines = [ln.strip() for ln in bbx_gt_txt.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    out: dict[str, list[dict[str, int | list[float]]]] = {}
+    i = 0
+    n = len(lines)
+    while i < n:
+        rel_path = lines[i]
+        i += 1
+        if i >= n:
+            break
+        cnt = int(lines[i])
+        i += 1
+        boxes: list[dict[str, int | list[float]]] = []
+        # WIDER FACE files with 0 faces still contain one dummy line "0 0 0 0 0 0 0 0 0 0"
+        step = max(1, cnt)
+        for j in range(step):
+            if i + j >= n:
+                break
+            parts = lines[i + j].split()
+            if cnt == 0 or len(parts) < 10:
+                continue
+            x, y, w, h = float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+            invalid = int(parts[7])
+            occlusion = int(parts[8])
+            boxes.append({"box_xyxy": [x, y, x + w, y + h], "invalid": invalid, "occlusion": occlusion})
+        i += step
+        out[rel_path] = boxes
+    return out
+
+
+def compute_attr_recall_update(
+    pred_boxes: np.ndarray,
+    pred_scores: np.ndarray,
+    attr_boxes: list[dict[str, int | list[float]]],
+    *,
+    conf_thresh: float,
+    iou_thresh: float = 0.5,
+    totals: dict[str, int],
+    hits: dict[str, int],
+) -> None:
+    """Accumulate recall counts by annotated WIDER occlusion and face-size bins (valid faces only)."""
+    valid = [b for b in attr_boxes if int(b["invalid"]) == 0]
+    if not valid:
+        return
+    gt_xyxy = np.asarray([b["box_xyxy"] for b in valid], dtype=np.float32).reshape(-1, 4)
+    keep = pred_scores >= conf_thresh
+    p_boxes = pred_boxes[keep]
+    p_scores = pred_scores[keep]
+    matched_gt = np.zeros((len(valid),), dtype=bool)
+    if p_boxes.shape[0] > 0:
+        order = np.argsort(-p_scores, kind="mergesort")
+        ious = compute_iou_matrix(p_boxes[order], gt_xyxy)
+        for i in range(ious.shape[0]):
+            row = ious[i]
+            # Greedy match against unmatched valid GT faces
+            unmatched = ~matched_gt
+            if not np.any(unmatched):
+                break
+            masked = np.where(unmatched, row, -1.0)
+            best_j = int(np.argmax(masked))
+            if float(masked[best_j]) >= iou_thresh:
+                matched_gt[best_j] = True
+
+    for j, b in enumerate(valid):
+        occ_name = OCCLUSION_LABELS.get(int(b["occlusion"]), "other")
+        size_name = classify_face_size(gt_xyxy[j])
+        keys = (
+            f"occ:{occ_name}",
+            f"size:{size_name}",
+            f"occ_x_size:{occ_name}__{size_name}",
+            "all_valid",
+        )
+        for k in keys:
+            totals[k] = totals.get(k, 0) + 1
+            if matched_gt[j]:
+                hits[k] = hits.get(k, 0) + 1
+
+
+def finalize_attr_recall(totals: dict[str, int], hits: dict[str, int]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for k in sorted(totals.keys()):
+        tot = int(totals[k])
+        hit = int(hits.get(k, 0))
+        out[k] = {"gt_faces": tot, "recalled": hit, "recall": round(hit / max(1, tot), 4)}
+    return out
 
 
 def _extract_mat_ground_truth(eval_gt_dir: Path) -> dict[str, Any]:
@@ -286,29 +389,34 @@ def run_benchmark(
     import cv2
     from scrfd_edge.backends import OnnxCpuBackend
     from scrfd_edge.decoder import decode_scrfd_outputs
-    from scrfd_edge.preprocess import preprocess_image, remap_detections
+    from scrfd_edge.preprocess import preprocess_image_nchw, remap_detections
 
     gt = load_or_build_gt(wider_dir)
+    attr_map = parse_wider_bbx_attributes(wider_dir / "wider_face_split" / "wider_face_val_bbx_gt.txt")
     images = gt["images"]
     if max_images > 0:
         images = images[:max_images]
     img_root = wider_dir / "WIDER_val" / "images"
 
     backend = OnnxCpuBackend(model_path, intra_op_num_threads=threads, allow_spinning=allow_spinning)
+    empty_rgb = np.empty((0, 0, 3), dtype=np.uint8)
 
     # Warmup on first image
     first_img = cv2.imread(str(img_root / images[0]["rel_path"]), cv2.IMREAD_COLOR)
     if first_img is None:
         raise FileNotFoundError(f"Missing WIDER FACE image: {img_root / images[0]['rel_path']}")
     for _ in range(3):
-        rgb0, nchw0, _ = preprocess_image(first_img, input_size)
-        backend.infer_raw(rgb0, nchw0)
+        nchw0, _ = preprocess_image_nchw(first_img, input_size)
+        backend.infer_raw(empty_rgb, nchw0)
 
     settings = ("easy", "medium", "hard")
     scores_by = {s: [] for s in settings}
     tp_by = {s: [] for s in settings}
     ign_by = {s: [] for s in settings}
     gt_counts = {s: 0 for s in settings}
+    attr_thresholds = (0.45, 0.50)
+    attr_totals: dict[str, dict[str, int]] = {f"{t:.2f}": {} for t in attr_thresholds}
+    attr_hits: dict[str, dict[str, int]] = {f"{t:.2f}": {} for t in attr_thresholds}
     infer_ms: list[float] = []
     e2e_ms: list[float] = []
 
@@ -319,9 +427,9 @@ def run_benchmark(
             raise FileNotFoundError(f"Missing WIDER FACE image: {img_root / entry['rel_path']}")
 
         t0 = time.perf_counter()
-        rgb, nchw, lb = preprocess_image(im, input_size)
+        nchw, lb = preprocess_image_nchw(im, input_size)
         t_inf0 = time.perf_counter()
-        raw = backend.infer_raw(rgb, nchw)
+        raw = backend.infer_raw(empty_rgb, nchw)
         t_inf1 = time.perf_counter()
         dets = remap_detections(decode_scrfd_outputs(raw, input_size, min_score, nms_thresh), lb)
         t1 = time.perf_counter()
@@ -345,6 +453,19 @@ def run_benchmark(
                 scores_by[s].append(sc)
                 tp_by[s].append(tp)
                 ign_by[s].append(ign)
+
+        if attr_map:
+            attr_boxes = attr_map.get(entry["rel_path"], [])
+            for thr in attr_thresholds:
+                tk = f"{thr:.2f}"
+                compute_attr_recall_update(
+                    p_boxes,
+                    p_scores,
+                    attr_boxes,
+                    conf_thresh=thr,
+                    totals=attr_totals[tk],
+                    hits=attr_hits[tk],
+                )
 
         if (idx + 1) % 500 == 0 or (idx + 1) == len(images):
             elapsed = time.perf_counter() - t_start
@@ -372,6 +493,9 @@ def run_benchmark(
         "metrics": {
             s: summarize_setting(scores_by[s], tp_by[s], ign_by[s], gt_counts[s], len(images))
             for s in settings
+        },
+        "occlusion_size_breakdown": {
+            tk: finalize_attr_recall(attr_totals[tk], attr_hits[tk]) for tk in attr_totals
         },
     }
 
