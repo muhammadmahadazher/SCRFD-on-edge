@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Sequence
 
 import numpy as np
@@ -39,6 +40,7 @@ class Detection:
         }
 
 
+@lru_cache(maxsize=32)
 def generate_anchor_centers(
     input_size: tuple[int, int] = (640, 640),
     stride: int = 8,
