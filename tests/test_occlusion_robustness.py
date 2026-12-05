@@ -379,3 +379,176 @@ def test_cofw_and_widerface_occlusion_helpers(tmp_path: Path) -> None:
     assert totals["occ:heavy"] == 1 and hits["occ:heavy"] == 1
     assert totals["occ_x_size:heavy__large_ge96"] == 1 and hits["occ_x_size:heavy__large_ge96"] == 1
     assert "occ:partial" not in totals
+
+
+def test_staggered_refresh_and_budget_prevents_clustering_and_prioritizes_new_and_uncertain() -> None:
+    tracker = PerTrackTemporalMemory()
+    # 4 co-entering faces separated horizontally across a 720p frame
+    four_faces = [
+        _make_det(60, 180, 160, 300, score=0.90),
+        _make_det(360, 180, 460, 300, score=0.88),
+        _make_det(660, 180, 760, 300, score=0.86),
+        _make_det(960, 180, 1060, 300, score=0.84),
+    ]
+
+    seen_embed_tids: set[int] = set()
+    # Frames 0..3: with budget=1, all 4 brand-new faces embed one per frame; deferred Tier 0 faces NEVER use cache
+    for fidx in range(4):
+        assigns = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step(four_faces)]
+        plan = tracker.plan_frame_refreshes(
+            four_faces,
+            assigns,
+            cadence=3,
+            gallery_version=1,
+            uncertain_thresh=0.50,
+            staggered=True,
+            max_embeds_per_frame=1,
+        )
+        run_indices = [i for i, (run, _, _) in enumerate(plan) if run]
+        assert len(run_indices) == 1
+        ri = run_indices[0]
+        tid = assigns[ri][0]
+        assert tid is not None
+        seen_embed_tids.add(tid)
+        tracker.update_fresh_identity(
+            tid,
+            outcome=OUTCOME_MATCH,
+            label=f"P{tid}",
+            person_id=tid,
+            match_score=0.85,
+            gallery_version=1,
+            stagger_cadence=3,
+        )
+        # All other uncached tracks on this frame must have allow_cache=False (no stale reuse)
+        for i, (run, reason, allow_cache) in enumerate(plan):
+            if i != ri and assigns[i][0] not in seen_embed_tids:
+                assert run is False and allow_cache is False and reason == "budget_deferred_uncached"
+
+    assert len(seen_embed_tids) == 4
+
+    # Frames 4..12: stable tracks refresh at most 1 per frame, even with budget=2 when staggered=True
+    for _ in range(9):
+        assigns = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step(four_faces)]
+        plan = tracker.plan_frame_refreshes(
+            four_faces,
+            assigns,
+            cadence=3,
+            gallery_version=1,
+            uncertain_thresh=0.50,
+            staggered=True,
+            max_embeds_per_frame=2,
+        )
+        run_indices = [i for i, (run, _, _) in enumerate(plan) if run]
+        assert len(run_indices) <= 1  # stable_cap=1 prevents stable tracks from clustering!
+        for ri in run_indices:
+            tid = assigns[ri][0]
+            assert tid is not None
+            tracker.update_fresh_identity(
+                tid, outcome=OUTCOME_MATCH, label=f"P{tid}", person_id=tid, match_score=0.85, gallery_version=1, stagger_cadence=3
+            )
+
+    # Uncertain track (score=0.38 < 0.50) MUST preempt a cadence_refresh stable track when budget=1
+    faces_with_uncertain = list(four_faces)
+    faces_with_uncertain[3] = _make_det(960, 180, 1060, 300, score=0.38)
+    # Force track 0 to be due for cadence_refresh at the same time
+    tids = [tid for tid, _, _, _, _ in tracker.step(faces_with_uncertain)]
+    tracker._tracks[tids[0]].frames_since_embed = 5
+    assigns = [(tid, None, False, False, False) for tid in tids]
+    plan = tracker.plan_frame_refreshes(
+        faces_with_uncertain,
+        assigns,
+        cadence=3,
+        gallery_version=1,
+        uncertain_thresh=0.50,
+        staggered=True,
+        max_embeds_per_frame=1,
+    )
+    assert plan[3][0] is True and plan[3][1] == "uncertain_detection"
+    assert plan[0][0] is False and plan[0][1] == "budget_deferred_cached"
+
+
+def test_budgeted_crossing_reacquisition_and_expiry_never_serve_stale_identity() -> None:
+    tracker = PerTrackTemporalMemory()
+    det_a = _make_det(150, 180, 270, 330, score=0.90)
+    det_b = _make_det(700, 180, 820, 330, score=0.88)
+
+    # Confirm both separated tracks across frames 0..1
+    for fidx in range(2):
+        assigns = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step([det_a, det_b])]
+        plan = tracker.plan_frame_refreshes(
+            [det_a, det_b], assigns, cadence=3, gallery_version=1, uncertain_thresh=0.50, staggered=True, max_embeds_per_frame=1
+        )
+        for i, (run, _, _) in enumerate(plan):
+            if run:
+                tid = assigns[i][0]
+                assert tid is not None
+                tracker.update_fresh_identity(
+                    tid, outcome=OUTCOME_MATCH, label="Alice" if i == 0 else "Bob", person_id=i + 1, match_score=0.90, gallery_version=1, stagger_cadence=3
+                )
+
+    # Ambiguous crossing on Frame 2 under budget=1: BOTH caches wiped immediately; deferred track MUST NOT reuse stale cache!
+    cross_a = _make_det(400, 180, 520, 330, score=0.90)
+    cross_b = _make_det(450, 180, 570, 330, score=0.88)
+    assigns_c = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step([cross_a, cross_b])]
+    assert all(a[4] is True for a in assigns_c)  # both marked is_crossing
+    plan_c = tracker.plan_frame_refreshes(
+        [cross_a, cross_b], assigns_c, cadence=3, gallery_version=1, uncertain_thresh=0.50, staggered=True, max_embeds_per_frame=1
+    )
+    assert sum(1 for run, _, _ in plan_c if run) == 1
+    deferred = [p for p in plan_c if not p[0]]
+    assert len(deferred) == 1
+    assert deferred[0] == (False, "budget_deferred_uncached", False)
+    # Verify both tracks' cached identities were wiped
+    for tid, _, _, _, _ in assigns_c:
+        assert tid is not None and tracker.get_cached_identity(tid) is None
+
+    # Anti-staleness expiry: if a cached track goes unrefreshed for >= max(cadence*3, 9) frames, cache expires to Tier 0!
+    tracker.reset()
+    assigns0 = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step([det_a])]
+    tid0 = assigns0[0][0]
+    assert tid0 is not None
+    tracker.update_fresh_identity(tid0, outcome=OUTCOME_MATCH, label="Alice", person_id=1, match_score=0.90, gallery_version=1)
+    tracker._tracks[tid0].frames_since_embed = 9
+    assigns1 = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step([det_a])]
+    plan1 = tracker.plan_frame_refreshes(
+        [det_a], assigns1, cadence=3, gallery_version=1, uncertain_thresh=0.50, staggered=True, max_embeds_per_frame=1
+    )
+    assert plan1[0] == (True, "cache_expired", False)
+    assert tracker.get_cached_identity(tid0) is None
+
+
+def test_start_occluded_per_track_scoring() -> None:
+    # 50 frames at 20 FPS (2s = 40 frames):
+    # - Alice (enrolled): identified at frame 10 (<= 2s)
+    # - Bob (enrolled): identified at frame 45 (> 2s, but identified_ever=True)
+    # - Carol (enrolled): stays Unknown throughout
+    # - Dave (unenrolled): falsely matched once at frame 5 -> ever_wrong_name=True
+    n = 50
+    gt_per_frame = [
+        [
+            {"bbox": [10, 10, 90, 110], "identity": "Alice", "enrolled": True, "occluded_active": True},
+            {"bbox": [150, 10, 230, 110], "identity": "Bob", "enrolled": True, "occluded_active": True},
+            {"bbox": [290, 10, 370, 110], "identity": "Carol", "enrolled": True, "occluded_active": True},
+            {"bbox": [430, 10, 510, 110], "identity": "Dave", "enrolled": False, "occluded_active": True},
+        ]
+        for _ in range(n)
+    ]
+    preds_per_frame = []
+    for f in range(n):
+        preds_per_frame.append([
+            {"bbox": [10, 10, 90, 110], "track_id": 1, "outcome": OUTCOME_MATCH if f >= 10 else OUTCOME_UNKNOWN, "label": "Alice" if f >= 10 else LABEL_UNKNOWN},
+            {"bbox": [150, 10, 230, 110], "track_id": 2, "outcome": OUTCOME_MATCH if f >= 45 else OUTCOME_UNKNOWN, "label": "Bob" if f >= 45 else LABEL_UNKNOWN},
+            {"bbox": [290, 10, 370, 110], "track_id": 3, "outcome": OUTCOME_UNKNOWN, "label": LABEL_UNKNOWN},
+            {"bbox": [430, 10, 510, 110], "track_id": 4, "outcome": OUTCOME_MATCH if f == 5 else OUTCOME_UNKNOWN, "label": "Alice" if f == 5 else LABEL_UNKNOWN},
+        ])
+    rec = bo.score_clip_predictions(preds_per_frame, gt_per_frame, fps_nominal=20.0)
+    agg = bo.aggregate_track_outcomes([rec])
+    assert agg["enrolled_tracks"] == 3
+    assert agg["enrolled_identified_within_2s"] == 1  # Alice
+    assert agg["enrolled_identified_ever"] == 2  # Alice + Bob
+    assert agg["enrolled_stayed_unknown"] == 1  # Carol
+    assert agg["enrolled_ever_wrong_name"] == 0
+    assert agg["unenrolled_tracks"] == 1
+    assert agg["unenrolled_ever_wrong_name"] == 1  # Dave
+    assert agg["total_ever_wrong_name"] == 1
+

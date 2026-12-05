@@ -57,10 +57,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "uncertain_det_thresh": 0.50,
         "gated_low_light_clahe": True,
         "enable_bounded_retry": True,
-        "enable_track_aware_retry": True,
+        "enable_track_aware_retry": False,
         "enable_padded_crop_refinement": False,
         "enable_occlusion_track_memory": True,
-        "description": "Calibrated ~20 FPS default (500M @ 0.45, gated low-light CLAHE, track-aware 2.5G retry, conservative occlusion track memory).",
+        "enable_staggered_refresh": True,
+        "live_max_embeds_per_frame": 1,
+        "description": "Calibrated ~20 FPS default (500M @ 0.45, gated low-light CLAHE, bounded 2.5G retry, conservative occlusion track memory, staggered refresh with 1-embed/frame live budget).",
     },
     PRESET_HIGH_SENSITIVITY: {
         "detector_model": MODEL_SCRFD_500M,
@@ -69,10 +71,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "uncertain_det_thresh": 0.50,
         "gated_low_light_clahe": True,
         "enable_bounded_retry": True,
-        "enable_track_aware_retry": True,
+        "enable_track_aware_retry": False,
         "enable_padded_crop_refinement": False,
         "enable_occlusion_track_memory": True,
-        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE, track-aware retry, and conservative match (>=0.52).",
+        "enable_staggered_refresh": True,
+        "live_max_embeds_per_frame": 1,
+        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE, staggered 1-embed/frame live budget, and conservative match (>=0.52).",
     },
     PRESET_QUALITY: {
         "detector_model": MODEL_SCRFD_25G,
@@ -84,7 +88,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "enable_track_aware_retry": True,
         "enable_padded_crop_refinement": True,
         "enable_occlusion_track_memory": True,
-        "description": "Higher-accuracy SCRFD 2.5G primary detector with padded 720p small-face refinement and conservative occlusion track memory (~14 FPS).",
+        "enable_staggered_refresh": True,
+        "live_max_embeds_per_frame": 1,
+        "description": "Higher-accuracy SCRFD 2.5G primary detector with padded 720p small-face refinement, occlusion track memory, and staggered 1-embed/frame live budget (~14 FPS).",
     },
 }
 
@@ -115,9 +121,11 @@ class PipelineSettings:
     gated_low_light_clahe: bool = True
     low_light_luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH
     enable_bounded_retry: bool = True
-    enable_track_aware_retry: bool = True
+    enable_track_aware_retry: bool = False
     enable_padded_crop_refinement: bool = False
     enable_occlusion_track_memory: bool = True
+    enable_staggered_refresh: bool = True
+    live_max_embeds_per_frame: int = 1
     preset: str = PRESET_STANDARD
     event_cooldown_s: float = 15.0
     store_snapshots: bool = False
@@ -204,6 +212,8 @@ class TrackTemporalState:
     cached_match_score: float | None = None
     cached_gallery_version: int = -1
     frames_since_embed: int = 0
+    frames_waiting_for_embed: int = 0
+    stagger_phase_applied: bool = False
     last_embed_frame_idx: int = -999999
     fresh_confirmation_count: int = 0
     # Conservative occlusion-robust track identity memory (wiped on crossing/reacquisition/gallery change)
@@ -223,6 +233,8 @@ class TrackTemporalState:
         self.cached_match_score = None
         self.cached_gallery_version = -1
         self.frames_since_embed = 0
+        self.frames_waiting_for_embed = 0
+        self.stagger_phase_applied = False
         self.confirmed_person_id = None
         self.confirmed_label = None
         self.confirmed_score = None
@@ -322,11 +334,13 @@ class PerTrackTemporalMemory:
         self._tracker = CausalFaceTracker(iou_threshold=self.iou_threshold, max_missed_frames=self.max_missed_frames)
         self._tracks: dict[int, TrackTemporalState] = {}
         self._frame_idx = 0
+        self._stagger_cursor = 0
 
     def reset(self) -> None:
         self._tracker = CausalFaceTracker(iou_threshold=self.iou_threshold, max_missed_frames=self.max_missed_frames)
         self._tracks.clear()
         self._frame_idx = 0
+        self._stagger_cursor = 0
 
     def get_recent_track_boxes(self, max_age: int = 3) -> list[np.ndarray]:
         """Return boxes of active tracks seen within the last max_age frames (runtime-only)."""
@@ -478,6 +492,130 @@ class PerTrackTemporalMemory:
             return None
         return (st.cached_outcome, st.cached_label, st.cached_person_id, st.cached_match_score)
 
+    def plan_frame_refreshes(
+        self,
+        dets: Sequence[Detection],
+        track_assignments: Sequence[tuple[int | None, float | None, bool, bool, bool]],
+        *,
+        cadence: int,
+        gallery_version: int,
+        uncertain_thresh: float,
+        staggered: bool = False,
+        max_embeds_per_frame: int = 0,
+    ) -> list[tuple[bool, str, bool]]:
+        """Decide per-face (run_embed, refresh_reason, allow_cache) with optional staggering and per-frame budget.
+
+        Safety invariants:
+        - Crossing, reacquisition, lost-track, and gallery-change ALWAYS invalidate cached & confirmed state.
+        - Tier 0 (new/reacquired/crossing/gallery_changed/cache_empty) NEVER reuses a stale identity;
+          if deferred by per-frame budget, it outputs Unknown and is prioritized on the very next frame.
+        - Deferred cached tracks expire to Tier 0 if unrefreshed for >= max(cadence * 3, 9) frames.
+        - When staggered=True, at most 1 stable (Tier 2) track refreshes per frame so stable tracks never cluster.
+        """
+        if cadence <= 1:
+            return [(True, "every_frame", False) for _ in dets]
+
+        # Classify every detection without mutating frames_since_embed yet
+        max_defer_age = max(cadence * 3, 9)
+        entries: list[tuple[int, bool, str, int]] = []  # (idx, need_refresh, reason, tier)
+        for idx, (det, (tid, _instab, is_new, is_reacq, is_cross)) in enumerate(zip(dets, track_assignments)):
+            uncertain = bool(det.score < uncertain_thresh)
+            if tid is None:
+                entries.append((idx, True, "every_frame", 0))
+                continue
+            st = self._tracks.get(tid)
+            if st is None or is_new:
+                entries.append((idx, True, "new_track", 0))
+                continue
+            if is_reacq:
+                st.invalidate_cache()
+                entries.append((idx, True, "reacquired_track", 0))
+                continue
+            if is_cross:
+                st.invalidate_cache()
+                entries.append((idx, True, "ambiguous_crossing", 0))
+                continue
+            if st.cached_gallery_version != -1 and st.cached_gallery_version != gallery_version:
+                st.invalidate_cache()
+                entries.append((idx, True, "gallery_changed", 0))
+                continue
+            if st.cached_label is None or st.cached_outcome is None:
+                entries.append((idx, True, "cache_empty", 0))
+                continue
+            if (staggered or max_embeds_per_frame > 0) and st.frames_since_embed >= max_defer_age:
+                st.invalidate_cache()
+                entries.append((idx, True, "cache_expired", 0))
+                continue
+            if uncertain:
+                entries.append((idx, True, "uncertain_detection", 1))
+                continue
+            if st.frames_since_embed >= cadence:
+                entries.append((idx, True, "cadence_refresh", 2))
+                continue
+            entries.append((idx, False, "cached", 99))
+
+        # Fast legacy path when staggering and budget are both disabled
+        if not staggered and max_embeds_per_frame <= 0:
+            plan: list[tuple[bool, str, bool]] = []
+            for idx, need, reason, _tier in entries:
+                tid = track_assignments[idx][0]
+                if not need and tid is not None:
+                    st = self._tracks.get(tid)
+                    if st is not None:
+                        st.frames_since_embed += 1
+                    plan.append((False, "cached", True))
+                else:
+                    plan.append((True, reason, False))
+            return plan
+
+        cap = int(max_embeds_per_frame) if max_embeds_per_frame > 0 else len(dets)
+        stable_cap = 1 if staggered else cap
+
+        refresh_candidates: list[tuple[int, int, int, float, int, str]] = []
+        for idx, need, reason, tier in entries:
+            if not need:
+                continue
+            tid = track_assignments[idx][0]
+            st = self._tracks.get(tid) if tid is not None else None
+            wait_age = int(st.frames_waiting_for_embed) if st is not None else 0
+            stale_age = int(st.frames_since_embed) if st is not None else 0
+            # Lower tuple sorts first: lower tier, longer wait, older embed, higher det score
+            refresh_candidates.append((tier, -wait_age, -stale_age, -float(dets[idx].score), idx, reason))
+        refresh_candidates.sort()
+
+        selected: set[int] = set()
+        stable_selected = 0
+        for tier, _w, _s, _sc, idx, _reason in refresh_candidates:
+            if len(selected) >= cap:
+                break
+            if tier == 2 and stable_selected >= stable_cap:
+                continue
+            selected.add(idx)
+            if tier == 2:
+                stable_selected += 1
+
+        plan = []
+        for idx, need, reason, tier in entries:
+            tid = track_assignments[idx][0]
+            st = self._tracks.get(tid) if tid is not None else None
+            if not need:
+                if st is not None:
+                    st.frames_since_embed += 1
+                plan.append((False, "cached", True))
+            elif idx in selected:
+                plan.append((True, reason, False))
+            else:
+                # Deferred by per-frame budget or stable-refresh staggering
+                if st is not None:
+                    st.frames_waiting_for_embed += 1
+                    st.frames_since_embed += 1
+                if tier == 0:
+                    # NEVER serve stale identity for uncached/crossing/reacquired/gallery-changed tracks!
+                    plan.append((False, "budget_deferred_uncached", False))
+                else:
+                    plan.append((False, "budget_deferred_cached", True))
+        return plan
+
     def update_fresh_identity(
         self,
         track_id: int,
@@ -488,6 +626,7 @@ class PerTrackTemporalMemory:
         match_score: float | None,
         gallery_version: int,
         count_as_fresh: bool = True,
+        stagger_cadence: int = 0,
     ) -> None:
         st = self._tracks.get(track_id)
         if st is None:
@@ -497,7 +636,24 @@ class PerTrackTemporalMemory:
         st.cached_person_id = person_id
         st.cached_match_score = match_score
         st.cached_gallery_version = int(gallery_version)
-        st.frames_since_embed = 1
+        st.frames_waiting_for_embed = 0
+        if stagger_cadence > 1 and not st.stagger_phase_applied:
+            # Spread initial cadence phase across [0, 1, ..., cadence-1] so co-entering tracks
+            # never refresh on the same frame once stable.
+            slot = self._stagger_cursor % int(stagger_cadence)
+            self._stagger_cursor += 1
+            # slot=0 -> frames_since_embed=1 (refresh in cadence frames)
+            # slot=1 -> frames_since_embed=0 (refresh in cadence+1 frames)
+            # slot=2 -> frames_since_embed=2 (refresh in cadence-1 frames, >=2)
+            if slot == 0:
+                st.frames_since_embed = 1
+            elif slot == 1:
+                st.frames_since_embed = 0
+            else:
+                st.frames_since_embed = min(int(stagger_cadence) - 1, 2)
+            st.stagger_phase_applied = True
+        else:
+            st.frames_since_embed = 1
         st.last_embed_frame_idx = self._frame_idx - 1
         if count_as_fresh:
             st.fresh_confirmation_count += 1
@@ -1347,42 +1503,66 @@ class RecognitionPipeline:
         gallery_ver = int(getattr(self.gallery_store, "version", 0))
         effective_cadence = max(1, int(live_embed_cadence)) if tracker is not None else 1
 
+        refresh_plan: list[tuple[bool, str, bool]]
+        if tracker is not None and effective_cadence > 1:
+            refresh_plan = tracker.plan_frame_refreshes(
+                dets,
+                track_assignments,
+                cadence=effective_cadence,
+                gallery_version=gallery_ver,
+                uncertain_thresh=settings.uncertain_det_thresh,
+                staggered=settings.enable_staggered_refresh,
+                max_embeds_per_frame=settings.live_max_embeds_per_frame,
+            )
+        else:
+            refresh_plan = [(True, "every_frame", False) for _ in dets]
+
         faces: list[FaceResult] = []
         arcface_calls = 0
         t_emb0 = time.perf_counter()
-        for det, (tid, instab, is_new, is_reacq, is_cross) in zip(dets, track_assignments):
+        for det, (tid, instab, is_new, is_reacq, is_cross), (need_refresh, refresh_reason, allow_cache) in zip(
+            dets, track_assignments, refresh_plan
+        ):
             uncertain = bool(det.score < settings.uncertain_det_thresh)
-            need_refresh = True
-            refresh_reason = "every_frame"
-            if tracker is not None and tid is not None and effective_cadence > 1:
-                need_refresh, refresh_reason = tracker.should_refresh_embedding(
-                    tid,
-                    cadence=effective_cadence,
-                    gallery_version=gallery_ver,
-                    uncertain=uncertain,
-                    is_new=is_new,
-                    is_reacquired=is_reacq,
-                    is_crossing=is_cross,
-                )
 
-            if not need_refresh and tracker is not None and tid is not None:
-                cached = tracker.get_cached_identity(tid)
-                if cached is not None:
-                    outcome, label, person_id, match_score = cached
+            if not need_refresh:
+                if allow_cache and tracker is not None and tid is not None:
+                    cached = tracker.get_cached_identity(tid)
+                    if cached is not None:
+                        outcome, label, person_id, match_score = cached
+                        faces.append(
+                            FaceResult(
+                                track_id=tid,
+                                bbox=[float(v) for v in det.bbox],
+                                landmarks=[[float(x), float(y)] for x, y in det.landmarks],
+                                det_score=float(det.score),
+                                outcome=outcome,
+                                label=label,
+                                person_id=person_id,
+                                match_score=match_score,
+                                uncertain=uncertain,
+                                landmark_instability=instab,
+                                embedding_fresh=False,
+                                refresh_reason=refresh_reason,
+                            )
+                        )
+                        continue
+                if not allow_cache:
+                    # Budget-deferred uncached/crossing/reacquired face: NEVER reuse stale identity
                     faces.append(
                         FaceResult(
                             track_id=tid,
                             bbox=[float(v) for v in det.bbox],
                             landmarks=[[float(x), float(y)] for x, y in det.landmarks],
                             det_score=float(det.score),
-                            outcome=outcome,
-                            label=label,
-                            person_id=person_id,
-                            match_score=match_score,
+                            outcome=OUTCOME_UNKNOWN,
+                            label=LABEL_UNKNOWN,
+                            person_id=None,
+                            match_score=None,
                             uncertain=uncertain,
                             landmark_instability=instab,
                             embedding_fresh=False,
-                            refresh_reason="cached",
+                            refresh_reason=refresh_reason,
                         )
                     )
                     continue
@@ -1446,6 +1626,7 @@ class RecognitionPipeline:
                     match_score=match_score,
                     gallery_version=gallery_ver,
                     count_as_fresh=counts_as_fresh,
+                    stagger_cadence=effective_cadence if settings.enable_staggered_refresh else 0,
                 )
 
             faces.append(

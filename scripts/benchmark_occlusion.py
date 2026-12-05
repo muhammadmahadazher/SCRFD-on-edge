@@ -410,6 +410,8 @@ def score_clip_predictions(
     track_identity_map: dict[int, str] = {}
     track_swaps = 0
     first_correct_frame: int | None = None
+    within_2s_frames = int(round(2.0 * fps_nominal))
+    person_tracks: dict[str, dict[str, Any]] = {}
 
     for fidx, (preds, gts) in enumerate(zip(preds_per_frame, gt_per_frame)):
         eval_gts = [g for g in gts if (not occluded_only_eval or g["occluded_active"])]
@@ -420,6 +422,17 @@ def score_clip_predictions(
         used_preds: set[int] = set()
         for g in eval_gts:
             gt_faces += 1
+            ident = str(g["identity"])
+            pt = person_tracks.get(ident)
+            if pt is None:
+                pt = {
+                    "identity": ident,
+                    "enrolled": bool(g["enrolled"]),
+                    "first_seen_frame": fidx,
+                    "first_correct_frame": None,
+                    "ever_wrong_name": False,
+                }
+                person_tracks[ident] = pt
             if g["enrolled"]:
                 enrolled_gt_faces += 1
             else:
@@ -452,11 +465,15 @@ def score_clip_predictions(
                         enrolled_correct_id += 1
                         if first_correct_frame is None:
                             first_correct_frame = fidx
+                        if pt["first_correct_frame"] is None:
+                            pt["first_correct_frame"] = fidx
                     elif p["outcome"] == OUTCOME_MATCH and p["label"] != g["identity"]:
                         enrolled_wrong_id += 1
+                        pt["ever_wrong_name"] = True
                 else:
                     if p["outcome"] == OUTCOME_MATCH:
                         unenrolled_false_id += 1
+                        pt["ever_wrong_name"] = True
 
         # Unmatched predictions on frames with no matching GT = false face boxes
         # (Only count as false box if IoU < 0.20 with ALL GT faces in the frame)
@@ -466,6 +483,27 @@ def score_clip_predictions(
             p_box = np.asarray(p["bbox"], dtype=np.float32)
             if not any(compute_box_iou(p_box, np.asarray(g["bbox"], dtype=np.float32)) >= 0.20 for g in gts):
                 false_face_boxes += 1
+
+    track_outcomes: list[dict[str, Any]] = []
+    for pt in person_tracks.values():
+        fcf = pt["first_correct_frame"]
+        fsf = int(pt["first_seen_frame"])
+        id_ever = fcf is not None
+        id_2s = bool(fcf is not None and (int(fcf) - fsf) <= within_2s_frames)
+        ever_wrong = bool(pt["ever_wrong_name"])
+        stayed_unknown = (not id_ever) and (not ever_wrong)
+        track_outcomes.append(
+            {
+                "identity": pt["identity"],
+                "enrolled": pt["enrolled"],
+                "first_seen_frame": fsf,
+                "first_correct_frame": fcf,
+                "identified_within_2s": id_2s,
+                "identified_ever": id_ever,
+                "ever_wrong_name": ever_wrong,
+                "stayed_unknown": stayed_unknown,
+            }
+        )
 
     return {
         "frames_scored": len(preds_per_frame),
@@ -480,6 +518,35 @@ def score_clip_predictions(
         "track_swaps": track_swaps,
         "first_correct_frame": first_correct_frame,
         "first_correct_ms": round(first_correct_frame * (1000.0 / fps_nominal), 1) if first_correct_frame is not None else None,
+        "track_outcomes": track_outcomes,
+    }
+
+
+def aggregate_track_outcomes(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """True per-track metrics for people entering already occluded (start_occluded)."""
+    enrolled_tracks = [t for r in records for t in r.get("track_outcomes", []) if t["enrolled"]]
+    unenrolled_tracks = [t for r in records for t in r.get("track_outcomes", []) if not t["enrolled"]]
+    n_en = len(enrolled_tracks)
+    n_un = len(unenrolled_tracks)
+    id_2s = sum(1 for t in enrolled_tracks if t["identified_within_2s"])
+    id_ever = sum(1 for t in enrolled_tracks if t["identified_ever"])
+    en_unk = sum(1 for t in enrolled_tracks if t["stayed_unknown"])
+    en_wrong = sum(1 for t in enrolled_tracks if t["ever_wrong_name"])
+    un_unk = sum(1 for t in unenrolled_tracks if t["stayed_unknown"])
+    un_wrong = sum(1 for t in unenrolled_tracks if t["ever_wrong_name"])
+    return {
+        "enrolled_tracks": n_en,
+        "enrolled_identified_within_2s": id_2s,
+        "enrolled_identified_within_2s_rate": round(id_2s / n_en, 4) if n_en else None,
+        "enrolled_identified_ever": id_ever,
+        "enrolled_identified_ever_rate": round(id_ever / n_en, 4) if n_en else None,
+        "enrolled_stayed_unknown": en_unk,
+        "enrolled_stayed_unknown_rate": round(en_unk / n_en, 4) if n_en else None,
+        "enrolled_ever_wrong_name": en_wrong,
+        "unenrolled_tracks": n_un,
+        "unenrolled_stayed_unknown": un_unk,
+        "unenrolled_ever_wrong_name": un_wrong,
+        "total_ever_wrong_name": en_wrong + un_wrong,
     }
 
 
@@ -532,6 +599,16 @@ def _enroll_split(
     gal.rebuild_from_db()
 
 
+def _filter_eval_clips(eval_clips: list[dict[str, Any]], clip_subset: str) -> list[dict[str, Any]]:
+    if clip_subset == "all":
+        return list(eval_clips)
+    if clip_subset == "doorway":
+        return [c for c in eval_clips if "classroom" not in c["clip_id"]]
+    if clip_subset == "classroom":
+        return [c for c in eval_clips if "classroom" in c["clip_id"]]
+    raise ValueError(f"Unsupported clip_subset {clip_subset!r}; choose all, doorway, or classroom.")
+
+
 def run_offline_evaluation(
     *,
     split: str,
@@ -539,16 +616,18 @@ def run_offline_evaluation(
     models_dir: Path,
     settings: PipelineSettings,
     embed_model: str = "w600k_mbf.onnx",
+    clip_subset: str = "all",
     bands: tuple[tuple[str, float, float, float], ...] = COVERAGE_BANDS,
     placements: tuple[str, ...] = PLACEMENTS,
     temporal_modes: tuple[str, ...] = TEMPORAL_MODES,
 ) -> dict[str, Any]:
     spec = build_split_spec(split, videos_dir)
+    selected_clips = _filter_eval_clips(spec["eval_clips"], clip_subset)
     ref_det = OnnxCpuBackend(models_dir / "scrfd_10g_bnkps_640x384.onnx", intra_op_num_threads=4, allow_spinning=False)
 
     # Pre-load clean frames and clean reference GT boxes once
     base_clips: list[tuple[dict[str, Any], list[np.ndarray], list[list[dict[str, Any]]]]] = []
-    for c in spec["eval_clips"]:
+    for c in selected_clips:
         frs = _read_video_slice(c["source_video"], c["start_f"], c["end_f"], c["step"])
         gts = extract_clean_reference_boxes(frs, ref_det, role_rule=c["role_rule"])
         base_clips.append((c, frs, gts))
@@ -653,43 +732,35 @@ def run_offline_evaluation(
         tm: aggregate_metrics([r for r in all_records if r["coverage_band"] == ">40-50%" and r["temporal_mode"] == tm])
         for tm in temporal_modes
     }
-    proc_by_band = {
-        bname: aggregate_metrics([r for r in proc_only_records if r["coverage_band"] == bname])
-        for bname, _, _, _ in bands
-    }
-    proc_by_placement_40_50 = {
-        pl: aggregate_metrics([r for r in proc_only_records if r["coverage_band"] == ">40-50%" and r["placement"] == pl])
-        for pl in placements
-    }
-    proc_by_tmode_40_50 = {
-        tm: aggregate_metrics([r for r in proc_only_records if r["coverage_band"] == ">40-50%" and r["temporal_mode"] == tm])
-        for tm in temporal_modes
-    }
-    streaming_by_scene = {
-        k: {
-            "elapsed_s": round(v["elapsed_s"], 2),
-            "frames_captured": int(v["captured"]),
-            "frames_processed": int(v["processed"]),
-            "frames_displayed": int(v["displayed"]),
-            "dropped_frames": int(v["dropped"]),
-            "drop_rate_pct": round(100.0 * v["dropped"] / max(1.0, v["captured"]), 2),
-            "unique_processed_fps": round(v["processed"] / max(1e-6, v["elapsed_s"]), 2),
-            "unique_displayed_fps": round(v["displayed"] / max(1e-6, v["elapsed_s"]), 2),
-        }
-        for k, v in scene_stats.items()
-        if v["captured"] > 0
+    start_occ_tracks = {
+        "overall_occluded": aggregate_track_outcomes(
+            [r for r in all_records if r["coverage_band"] != "0%" and r["temporal_mode"] == "start_occluded"]
+        ),
+        "by_coverage_band": {
+            bname: aggregate_track_outcomes(
+                [r for r in all_records if r["coverage_band"] == bname and r["temporal_mode"] in ("start_occluded", "clean")]
+            )
+            for bname, _, _, _ in bands
+        },
+        "band_40_50_by_placement": {
+            pl: aggregate_track_outcomes(
+                [r for r in all_records if r["coverage_band"] == ">40-50%" and r["temporal_mode"] == "start_occluded" and r["placement"] == pl]
+            )
+            for pl in placements
+        },
     }
 
     return {
         "mode": "offline",
         "coverage_definition": "box-area coverage (overlap(occluder, ref_face_box) / area(ref_face_box))",
         "split": split,
+        "clip_subset": clip_subset,
         "distinct_people": {
             "enrolled": spec["distinct_people_enrolled"],
             "unenrolled": spec["distinct_people_unenrolled"],
             "total": spec["distinct_people_total"],
         },
-        "source_eval_clips": len(spec["eval_clips"]),
+        "source_eval_clips": len(selected_clips),
         "generated_clips_evaluated": len(all_records),
         "total_frames_evaluated": total_frames,
         "embed_model": embed_model,
@@ -704,6 +775,7 @@ def run_offline_evaluation(
         "by_coverage_band": by_band,
         "band_40_50_by_placement": by_placement_40_50,
         "band_40_50_by_temporal_mode": by_tmode_40_50,
+        "start_occluded_per_track": start_occ_tracks,
         "empty_false_face_boxes": sum(r["false_face_boxes"] for r in all_records if r["clip_id"] == "hold_empty_corridor"),
     }
 
@@ -715,6 +787,7 @@ def run_live_https_replay(
     models_dir: Path,
     settings_patch: dict[str, Any],
     embed_model: str = "w600k_mbf.onnx",
+    clip_subset: str = "all",
     fps: float = 20.0,
     bands: tuple[tuple[str, float, float, float], ...] = COVERAGE_BANDS,
     placements: tuple[str, ...] = PLACEMENTS,
@@ -730,9 +803,10 @@ def run_live_https_replay(
     from scrfd_edge.webapp.cli import generate_self_signed_cert
 
     spec = build_split_spec(split, videos_dir)
+    selected_clips = _filter_eval_clips(spec["eval_clips"], clip_subset)
     ref_det = OnnxCpuBackend(models_dir / "scrfd_10g_bnkps_640x384.onnx", intra_op_num_threads=4, allow_spinning=False)
     base_clips = []
-    for c in spec["eval_clips"]:
+    for c in selected_clips:
         frs = _read_video_slice(c["source_video"], c["start_f"], c["end_f"], c["step"])
         gts = extract_clean_reference_boxes(frs, ref_det, role_rule=c["role_rule"])
         base_clips.append((c, frs, gts))
@@ -824,6 +898,8 @@ def run_live_https_replay(
     tot_retry_helped = 0
     all_p95s: list[float] = []
     all_meds: list[float] = []
+    all_frame_lats_ms: list[float] = []
+    all_arcface_calls_per_frame: list[int] = []
     temps: list[float] = []
 
     with tempfile.TemporaryDirectory() as td:
@@ -873,6 +949,8 @@ def run_live_https_replay(
                                 best_k = k
                     last_matched_k[0] = best_k
                     clip_obs_preds.append((best_k, [f.to_dict() for f in res.faces]))
+                    all_frame_lats_ms.append(float(res.total_ms))
+                    all_arcface_calls_per_frame.append(int(res.arcface_calls))
             return res
 
         app.state.pipeline.analyze_frame = _observed_analyze  # type: ignore[assignment]
@@ -1103,16 +1181,41 @@ def run_live_https_replay(
         if v["captured"] > 0
     }
 
+    start_occ_tracks = {
+        "overall_occluded": aggregate_track_outcomes(
+            [r for r in all_records if r["coverage_band"] != "0%" and r["temporal_mode"] == "start_occluded"]
+        ),
+        "by_coverage_band": {
+            bname: aggregate_track_outcomes(
+                [r for r in all_records if r["coverage_band"] == bname and r["temporal_mode"] in ("start_occluded", "clean")]
+            )
+            for bname, _, _, _ in bands
+        },
+        "band_40_50_by_placement": {
+            pl: aggregate_track_outcomes(
+                [r for r in all_records if r["coverage_band"] == ">40-50%" and r["temporal_mode"] == "start_occluded" and r["placement"] == pl]
+            )
+            for pl in placements
+        },
+    }
+    arc_hist: dict[str, int] = {}
+    for c in all_arcface_calls_per_frame:
+        k = str(c) if c < 4 else "4+"
+        arc_hist[k] = arc_hist.get(k, 0) + 1
+    n_arc_frames = max(1, len(all_arcface_calls_per_frame))
+    tot_arc_calls = int(sum(all_arcface_calls_per_frame))
+
     return {
         "mode": "live_https_replay",
         "coverage_definition": "box-area coverage (overlap(occluder, ref_face_box) / area(ref_face_box))",
         "split": split,
+        "clip_subset": clip_subset,
         "distinct_people": {
             "enrolled": spec["distinct_people_enrolled"],
             "unenrolled": spec["distinct_people_unenrolled"],
             "total": spec["distinct_people_total"],
         },
-        "source_eval_clips": len(spec["eval_clips"]),
+        "source_eval_clips": len(selected_clips),
         "generated_clips_evaluated": len(all_records),
         "live_streaming": {
             "total_elapsed_s": round(tot_elapsed_s, 2),
@@ -1125,8 +1228,17 @@ def run_live_https_replay(
             "unique_displayed_fps": round(tot_displayed / max(1e-6, tot_elapsed_s), 2),
             "https_preview_frames_received": tot_https_frames,
             "https_preview_errors": tot_https_errors,
-            "processing_median_ms": round(float(np.median(all_meds)), 2) if all_meds else None,
-            "processing_p95_ms": round(float(np.percentile(all_p95s, 95)), 2) if all_p95s else None,
+            "processing_median_ms": round(float(np.median(all_frame_lats_ms)), 2) if all_frame_lats_ms else None,
+            "processing_p95_ms": round(float(np.percentile(all_frame_lats_ms, 95)), 2) if all_frame_lats_ms else None,
+            "clip_p95_p95_ms": round(float(np.percentile(all_p95s, 95)), 2) if all_p95s else None,
+            "arcface_calls_total": tot_arc_calls,
+            "arcface_calls_per_sec": round(tot_arc_calls / max(1e-6, tot_elapsed_s), 2),
+            "arcface_calls_per_frame_mean": round(tot_arc_calls / n_arc_frames, 3),
+            "arcface_calls_per_frame_p95": round(float(np.percentile(all_arcface_calls_per_frame, 95)), 2) if all_arcface_calls_per_frame else 0.0,
+            "arcface_calls_per_frame_max": int(max(all_arcface_calls_per_frame)) if all_arcface_calls_per_frame else 0,
+            "arcface_burst_ge2_pct": round(100.0 * sum(1 for c in all_arcface_calls_per_frame if c >= 2) / n_arc_frames, 2),
+            "arcface_burst_ge3_pct": round(100.0 * sum(1 for c in all_arcface_calls_per_frame if c >= 3) / n_arc_frames, 2),
+            "arcface_calls_histogram": dict(sorted(arc_hist.items())),
             "retry_attempts": tot_retries,
             "retry_helped": tot_retry_helped,
             "retry_rate_pct": round(100.0 * tot_retries / max(1, tot_processed), 2),
@@ -1137,6 +1249,7 @@ def run_live_https_replay(
         "by_coverage_band": by_band,
         "band_40_50_by_placement": by_placement_40_50,
         "band_40_50_by_temporal_mode": by_tmode_40_50,
+        "start_occluded_per_track": start_occ_tracks,
         "processed_frames_only": {
             "by_coverage_band": proc_by_band,
             "band_40_50_by_placement": proc_by_placement_40_50,
@@ -1151,15 +1264,28 @@ def main() -> int:
     p.add_argument("--videos-dir", required=True, type=Path)
     p.add_argument("--models-dir", required=True, type=Path)
     p.add_argument("--split", choices=("tuning", "holdout"), default="tuning")
+    p.add_argument("--clip-subset", choices=("all", "doorway", "classroom"), default="all")
     p.add_argument("--mode", choices=("offline", "live_https"), default="offline")
-    p.add_argument("--profile", choices=("baseline", "standard", "quality"), default="standard")
+    p.add_argument(
+        "--profile",
+        choices=(
+            "baseline",
+            "a3_track_mem",
+            "a5_standard",
+            "standard",
+            "quality",
+            "a3_stagger_b1",
+            "a5_stagger_b1",
+            "a3_stagger_b2",
+        ),
+        default="standard",
+    )
     p.add_argument("--embed-model", default="w600k_mbf.onnx")
     p.add_argument("--fps", type=float, default=20.0)
     p.add_argument("--out-json", type=Path, default=None)
     args = p.parse_args()
 
     if args.profile == "baseline":
-        preset = PRESET_STANDARD
         patch = {
             "preset": PRESET_STANDARD,
             "detector_model": MODEL_SCRFD_500M,
@@ -1172,9 +1298,74 @@ def main() -> int:
             "enable_track_aware_retry": False,
             "enable_padded_crop_refinement": False,
             "enable_occlusion_track_memory": False,
+            "enable_staggered_refresh": False,
+            "live_max_embeds_per_frame": 0,
+        }
+    elif args.profile == "a3_track_mem":
+        patch = {
+            "preset": PRESET_STANDARD,
+            "detector_model": MODEL_SCRFD_500M,
+            "detector_input_size": "640x384",
+            "live_embed_cadence": 3,
+            "det_conf_thresh": 0.45,
+            "match_thresh": 0.45,
+            "gated_low_light_clahe": True,
+            "enable_bounded_retry": True,
+            "enable_track_aware_retry": False,
+            "enable_padded_crop_refinement": False,
+            "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": False,
+            "live_max_embeds_per_frame": 0,
+        }
+    elif args.profile == "a3_stagger_b1":
+        patch = {
+            "preset": PRESET_STANDARD,
+            "detector_model": MODEL_SCRFD_500M,
+            "detector_input_size": "640x384",
+            "live_embed_cadence": 3,
+            "det_conf_thresh": 0.45,
+            "match_thresh": 0.45,
+            "gated_low_light_clahe": True,
+            "enable_bounded_retry": True,
+            "enable_track_aware_retry": False,
+            "enable_padded_crop_refinement": False,
+            "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": True,
+            "live_max_embeds_per_frame": 1,
+        }
+    elif args.profile == "a5_stagger_b1":
+        patch = {
+            "preset": PRESET_STANDARD,
+            "detector_model": MODEL_SCRFD_500M,
+            "detector_input_size": "640x384",
+            "live_embed_cadence": 3,
+            "det_conf_thresh": 0.45,
+            "match_thresh": 0.45,
+            "gated_low_light_clahe": True,
+            "enable_bounded_retry": True,
+            "enable_track_aware_retry": True,
+            "enable_padded_crop_refinement": False,
+            "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": True,
+            "live_max_embeds_per_frame": 1,
+        }
+    elif args.profile == "a3_stagger_b2":
+        patch = {
+            "preset": PRESET_STANDARD,
+            "detector_model": MODEL_SCRFD_500M,
+            "detector_input_size": "640x384",
+            "live_embed_cadence": 3,
+            "det_conf_thresh": 0.45,
+            "match_thresh": 0.45,
+            "gated_low_light_clahe": True,
+            "enable_bounded_retry": True,
+            "enable_track_aware_retry": False,
+            "enable_padded_crop_refinement": False,
+            "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": True,
+            "live_max_embeds_per_frame": 2,
         }
     elif args.profile == "quality":
-        preset = PRESET_QUALITY
         patch = {
             "preset": PRESET_QUALITY,
             "detector_model": MODEL_SCRFD_25G,
@@ -1188,8 +1379,7 @@ def main() -> int:
             "enable_padded_crop_refinement": True,
             "enable_occlusion_track_memory": True,
         }
-    else:
-        preset = PRESET_STANDARD
+    elif args.profile == "a5_standard":
         patch = {
             "preset": PRESET_STANDARD,
             "detector_model": MODEL_SCRFD_500M,
@@ -1202,6 +1392,25 @@ def main() -> int:
             "enable_track_aware_retry": True,
             "enable_padded_crop_refinement": False,
             "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": False,
+            "live_max_embeds_per_frame": 0,
+        }
+    else:
+        # standard default -> promoted a3_stagger_b1 winner
+        patch = {
+            "preset": PRESET_STANDARD,
+            "detector_model": MODEL_SCRFD_500M,
+            "detector_input_size": "640x384",
+            "live_embed_cadence": 3,
+            "det_conf_thresh": 0.45,
+            "match_thresh": 0.45,
+            "gated_low_light_clahe": True,
+            "enable_bounded_retry": True,
+            "enable_track_aware_retry": False,
+            "enable_padded_crop_refinement": False,
+            "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": True,
+            "live_max_embeds_per_frame": 1,
         }
 
     if args.mode == "offline":
@@ -1212,6 +1421,7 @@ def main() -> int:
             models_dir=args.models_dir,
             settings=settings,
             embed_model=args.embed_model,
+            clip_subset=args.clip_subset,
         )
     else:
         res = run_live_https_replay(
@@ -1220,6 +1430,7 @@ def main() -> int:
             models_dir=args.models_dir,
             settings_patch=patch,
             embed_model=args.embed_model,
+            clip_subset=args.clip_subset,
             fps=args.fps,
         )
 

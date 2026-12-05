@@ -91,6 +91,8 @@ class SettingsUpdateRequest(BaseModel):
     enable_track_aware_retry: bool | None = None
     enable_padded_crop_refinement: bool | None = None
     enable_occlusion_track_memory: bool | None = None
+    enable_staggered_refresh: bool | None = None
+    live_max_embeds_per_frame: int | None = Field(default=None, ge=0, le=16)
     event_cooldown_s: float | None = Field(default=None, ge=0.0, le=3600.0)
     store_snapshots: bool | None = None
     snapshot_retention_days: int | None = Field(default=None, ge=0, le=365)
@@ -347,6 +349,8 @@ def create_app(
                 "enable_track_aware_retry",
                 "enable_padded_crop_refinement",
                 "enable_occlusion_track_memory",
+                "enable_staggered_refresh",
+                "live_max_embeds_per_frame",
             ):
                 if k in PRESETS[preset_name]:
                     updates.setdefault(k, PRESETS[preset_name][k])
