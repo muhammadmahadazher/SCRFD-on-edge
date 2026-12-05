@@ -552,3 +552,156 @@ def test_start_occluded_per_track_scoring() -> None:
     assert agg["unenrolled_ever_wrong_name"] == 1  # Dave
     assert agg["total_ever_wrong_name"] == 1
 
+
+def test_live_cadence_1_obeys_per_frame_and_time_based_cap_while_offline_embeds_all() -> None:
+    """Regression test: live_embed_cadence=1 MUST NOT bypass live per-frame or time-based budgets."""
+    from scrfd_edge.webapp.pipeline import PipelineSettings, RecognitionPipeline
+
+    four_faces = [
+        _make_det(60, 180, 160, 300, score=0.90),
+        _make_det(360, 180, 460, 300, score=0.88),
+        _make_det(660, 180, 760, 300, score=0.86),
+        _make_det(960, 180, 1060, 300, score=0.84),
+    ]
+
+    # 1. Direct plan_frame_refreshes check at cadence=1 with per-frame cap=1
+    tracker = PerTrackTemporalMemory()
+    assigns = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step(four_faces)]
+    plan = tracker.plan_frame_refreshes(
+        four_faces,
+        assigns,
+        cadence=1,
+        gallery_version=1,
+        uncertain_thresh=0.50,
+        staggered=True,
+        max_embeds_per_frame=1,
+        budget_per_sec=9.0,
+        burst_capacity=2,
+        now_ts=10.0,
+    )
+    assert sum(1 for run, _, _ in plan if run) == 1
+    # All 3 deferred uncached faces MUST have allow_cache=False (remain Unknown)
+    deferred = [p for p in plan if not p[0]]
+    assert len(deferred) == 3
+    assert all(p == (False, "budget_deferred_uncached", False) for p in deferred)
+
+    # 2. Full RecognitionPipeline.analyze_frame check: live (tracker != None) vs offline (tracker == None)
+    class _StubDetMgr:
+        input_size = (640, 384)
+        needs_rgb_uint8 = False
+        def has_secondary_detector(self) -> bool:
+            return False
+
+    class _StubEmbedder:
+        input_size = (112, 112)
+        def __init__(self) -> None:
+            self.calls = 0
+        def embed(self, crop: np.ndarray) -> np.ndarray:
+            self.calls += 1
+            v = np.zeros(512, dtype=np.float32)
+            v[0] = 1.0
+            return v
+
+    emb = _StubEmbedder()
+    gal = _StubGallery(np.ones(512, dtype=np.float32), person_id=1, label="Alice")
+    pipe = RecognitionPipeline(detector_manager=_StubDetMgr(), embedder=emb, gallery_store=gal)  # type: ignore[arg-type]
+    pipe.detect_faces = lambda *a, **kw: (four_faces, {"actual_backend": "cpu", "actual_precision": "FP32", "fallback_active": False, "fallback_reason": None}, 10.0)  # type: ignore[method-assign]
+
+    frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    live_settings = PipelineSettings(
+        enable_staggered_refresh=True,
+        live_max_embeds_per_frame=1,
+        live_embed_budget_per_sec=9.0,
+        live_embed_burst=2,
+    )
+
+    # Live mode with cadence=1 MUST still respect the cap (1 call, NOT 4!)
+    res_live = pipe.analyze_frame(frame, live_settings, tracker=PerTrackTemporalMemory(), live_embed_cadence=1)
+    assert res_live.arcface_calls == 1
+    assert emb.calls == 1
+    assert sum(1 for f in res_live.faces if f.refresh_reason == "budget_deferred_uncached" and f.label == LABEL_UNKNOWN) == 3
+
+    # Offline mode (tracker=None) MUST still embed ALL 4 faces without live throttling!
+    emb.calls = 0
+    res_offline = pipe.analyze_frame(frame, live_settings, tracker=None, live_embed_cadence=1)
+    assert res_offline.arcface_calls == 4
+    assert emb.calls == 4
+
+
+def test_shared_time_based_token_bucket_rate_burst_fairness_and_safety() -> None:
+    """Verify 9/s shared token bucket gives Tier-0 burst, SCRFD-only frames, fair scheduling, and crossing safety."""
+    tracker = PerTrackTemporalMemory()
+    four_faces = [
+        _make_det(60, 180, 160, 300, score=0.90),
+        _make_det(360, 180, 460, 300, score=0.88),
+        _make_det(660, 180, 760, 300, score=0.86),
+        _make_det(960, 180, 1060, 300, score=0.42),  # chronically uncertain (<0.50) face!
+    ]
+
+    embeds_by_tid: dict[int, int] = {}
+    calls_per_frame: list[int] = []
+    t = 100.0
+    # Simulate 60 frames = 3.0s at 20 FPS (dt=0.05s)
+    for fidx in range(60):
+        assigns = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step(four_faces)]
+        plan = tracker.plan_frame_refreshes(
+            four_faces,
+            assigns,
+            cadence=3,
+            gallery_version=1,
+            uncertain_thresh=0.50,
+            staggered=True,
+            max_embeds_per_frame=1,
+            budget_per_sec=9.0,
+            burst_capacity=2,
+            now_ts=t,
+        )
+        t += 0.05
+        run_indices = [i for i, (run, _, _) in enumerate(plan) if run]
+        assert len(run_indices) <= 1
+        calls_per_frame.append(len(run_indices))
+        for ri in run_indices:
+            tid = assigns[ri][0]
+            assert tid is not None
+            embeds_by_tid[tid] = embeds_by_tid.get(tid, 0) + 1
+            tracker.update_fresh_identity(
+                tid, outcome=OUTCOME_UNKNOWN, label=LABEL_UNKNOWN, person_id=None, match_score=0.10, gallery_version=1, stagger_cadence=3
+            )
+
+    # 1. Burst lets all 4 brand-new entering faces run immediately in frames 0..3
+    assert calls_per_frame[:4] == [1, 1, 1, 1]
+    # 2. Steady-state (frames 4..59 = 2.8s) leaves >=45% SCRFD-only breathing frames and stays near 9/s
+    steady = calls_per_frame[4:]
+    zero_frames = sum(1 for c in steady if c == 0)
+    assert zero_frames >= int(0.45 * len(steady))
+    steady_rate = sum(steady) / (len(steady) * 0.05)
+    assert 7.0 <= steady_rate <= 9.6
+    # 3. Fairness: chronically uncertain track #4 MUST NOT starve the other 3 tracks
+    assert len(embeds_by_tid) == 4
+    assert min(embeds_by_tid.values()) >= 5
+    assert max(embeds_by_tid.values()) <= 2 * min(embeds_by_tid.values())
+
+    # 4. Crossing invalidation under drained token bucket: NEVER serves stale identity
+    tracker._bucket_tokens = -0.5  # simulate drained bucket
+    cross_a = _make_det(400, 180, 520, 330, score=0.90)
+    cross_b = _make_det(450, 180, 570, 330, score=0.88)
+    assigns_c = [(tid, instab, is_new, is_reacq, is_cross) for tid, instab, is_new, is_reacq, is_cross in tracker.step([cross_a, cross_b])]
+    assert all(a[4] is True for a in assigns_c)
+    plan_c = tracker.plan_frame_refreshes(
+        [cross_a, cross_b],
+        assigns_c,
+        cadence=3,
+        gallery_version=1,
+        uncertain_thresh=0.50,
+        staggered=True,
+        max_embeds_per_frame=1,
+        budget_per_sec=9.0,
+        burst_capacity=2,
+        now_ts=t,
+    )
+    for run, reason, allow_cache in plan_c:
+        assert allow_cache is False
+        if not run:
+            assert reason == "budget_deferred_uncached"
+
+

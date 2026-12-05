@@ -50,7 +50,7 @@ All calibration images were letterboxed to `640×640` using the exact runtime pr
 
 1. **WIDER FACE Validation Set (`3,226` images, `39,123` valid GT faces with occlusion & size attributes):** Official CUHK MMLab release (`https://mmlab.ie.cuhk.edu.hk/projects/WIDERFace/index.html`, `WIDER_val.zip`, `wider_face_split.zip`, `eval_tools.zip`).
 2. **COFW Color Test Set (`COFW_test_color.mat`, `507` real occluded face images, 29 landmarks with per-landmark occlusion flags):** Official CaltechDATA archive (`https://data.caltech.edu/records/bc0bf-nc666`, `COFW_color.zip`, `COFW_test_color.mat`, `120,945,708 B`, CRC32 `1d625e49`, SHA-256 `44e52d3592e19ba605f95bcb1163ba961cd1e697ed1c9e57508366b7c48f7631`).
-3. **Permitted Multi-Identity Video Corpus (Apache-2.0):** `intel-iot-devkit/sample-videos` (`head-pose-face-detection-female.mp4`, `head-pose-face-detection-male.mp4`, `head-pose-face-detection-female-and-male.mp4` for Tuning; `face-demographics-walking.mp4`, `face-demographics-walking-and-pause.mp4`, `classroom.mp4` for strictly disjoint Holdout).
+3. **Permitted Multi-Identity Video Corpus (Apache-2.0):** `intel-iot-devkit/sample-videos` (`head-pose-face-detection-female.mp4`, `head-pose-face-detection-male.mp4`, `head-pose-face-detection-female-and-male.mp4` for Tuning; `face-demographics-walking.mp4`, `face-demographics-walking-and-pause.mp4`, `classroom.mp4` for Holdout; `driver-action-recognition.mp4` for independent out-of-domain Extra Holdout validation with 4 additional unseen people).
 
 ---
 

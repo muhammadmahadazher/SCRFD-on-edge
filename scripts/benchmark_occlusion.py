@@ -226,6 +226,15 @@ def extract_clean_reference_boxes(
                     gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": left_id, "enrolled": True})
                 else:
                     gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": right_id, "enrolled": False})
+        elif role_rule.startswith("dual_lr_un_en:"):
+            # dual_lr_un_en:LeftId:RightId (left unenrolled, right enrolled; split at x=360)
+            _, left_id, right_id = role_rule.split(":")
+            for d in dets:
+                cx = 0.5 * float(d.bbox[0] + d.bbox[2])
+                if cx < 360.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": left_id, "enrolled": False})
+                else:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": right_id, "enrolled": True})
         elif role_rule == "all_unenrolled_classroom":
             # Sort left-to-right to assign stable Classroom_1..4 labels
             for k, d in enumerate(sorted(dets, key=lambda x: float(x.bbox[0]))):
@@ -338,7 +347,57 @@ def build_split_spec(split: str, videos_dir: Path) -> dict[str, Any]:
                 },
             ],
         }
-    raise ValueError(f"Unknown split {split!r}; choose 'tuning' or 'holdout'.")
+    if split == "extra_holdout":
+        # Additional held-out validation split from driver-action-recognition.mp4 (4 brand-new unseen people)
+        # Enrollment frames and evaluation clips are separated by >400-1000 frames (zero overlap with tuning/holdout).
+        drv = videos_dir / "driver-action-recognition.mp4"
+        return {
+            "split": "extra_holdout",
+            "distinct_people_enrolled": 2,
+            "distinct_people_unenrolled": 2,
+            "distinct_people_total": 4,
+            "enroll": [
+                {
+                    "identity": "Driver_1",
+                    "video": drv,
+                    "indices": [0, 120, 240],
+                    "crop_half": None,
+                },
+                {
+                    "identity": "Driver_2",
+                    "video": drv,
+                    "indices": [6040, 6160, 6280],
+                    "crop_half": None,
+                },
+            ],
+            "eval_clips": [
+                {
+                    "clip_id": "extra_driver1_solo",
+                    "source_video": drv,
+                    "start_f": 1300,
+                    "end_f": 1520,
+                    "step": 2,  # 110 frames
+                    "role_rule": "single_enrolled:Driver_1",
+                },
+                {
+                    "clip_id": "extra_driver2_pass1_dual",
+                    "source_video": drv,
+                    "start_f": 6640,
+                    "end_f": 6860,
+                    "step": 2,  # 110 frames (Passenger_1 unenrolled left + Driver_2 enrolled right)
+                    "role_rule": "dual_lr_un_en:Passenger_1:Driver_2",
+                },
+                {
+                    "clip_id": "extra_driver3_unenrolled",
+                    "source_video": drv,
+                    "start_f": 10480,
+                    "end_f": 10700,
+                    "step": 2,  # 110 frames (unenrolled)
+                    "role_rule": "single_unenrolled:Driver_3",
+                },
+            ],
+        }
+    raise ValueError(f"Unknown split {split!r}; choose 'tuning', 'holdout', or 'extra_holdout'.")
 
 
 def generate_occluded_clip_copy(
@@ -900,6 +959,10 @@ def run_live_https_replay(
     all_meds: list[float] = []
     all_frame_lats_ms: list[float] = []
     all_arcface_calls_per_frame: list[int] = []
+    arcface_trigger_reasons: dict[str, int] = {}
+    non_embed_reasons: dict[str, int] = {}
+    all_wait_frames: list[int] = []
+    tier0_wait_frames: list[int] = []
     temps: list[float] = []
 
     with tempfile.TemporaryDirectory() as td:
@@ -951,6 +1014,19 @@ def run_live_https_replay(
                     clip_obs_preds.append((best_k, [f.to_dict() for f in res.faces]))
                     all_frame_lats_ms.append(float(res.total_ms))
                     all_arcface_calls_per_frame.append(int(res.arcface_calls))
+                    for f in res.faces:
+                        tr = f.embed_trigger_reason or f.refresh_reason
+                        if tr in ("cached", "budget_deferred_cached", "budget_deferred_uncached"):
+                            non_embed_reasons[tr] = non_embed_reasons.get(tr, 0) + 1
+                            if tr == "budget_deferred_uncached":
+                                tier0_wait_frames.append(int(f.wait_frames))
+                            if tr.startswith("budget_deferred"):
+                                all_wait_frames.append(int(f.wait_frames))
+                        else:
+                            arcface_trigger_reasons[tr] = arcface_trigger_reasons.get(tr, 0) + 1
+                            all_wait_frames.append(int(f.wait_frames))
+                            if tr in ("new_track", "reacquired_track", "ambiguous_crossing", "gallery_changed", "cache_empty", "cache_expired"):
+                                tier0_wait_frames.append(int(f.wait_frames))
             return res
 
         app.state.pipeline.analyze_frame = _observed_analyze  # type: ignore[assignment]
@@ -1239,6 +1315,13 @@ def run_live_https_replay(
             "arcface_burst_ge2_pct": round(100.0 * sum(1 for c in all_arcface_calls_per_frame if c >= 2) / n_arc_frames, 2),
             "arcface_burst_ge3_pct": round(100.0 * sum(1 for c in all_arcface_calls_per_frame if c >= 3) / n_arc_frames, 2),
             "arcface_calls_histogram": dict(sorted(arc_hist.items())),
+            "arcface_trigger_reasons": dict(sorted(arcface_trigger_reasons.items(), key=lambda kv: -kv[1])),
+            "non_embed_reasons": dict(sorted(non_embed_reasons.items(), key=lambda kv: -kv[1])),
+            "max_wait_frames": int(max(all_wait_frames)) if all_wait_frames else 0,
+            "p95_wait_frames": round(float(np.percentile(all_wait_frames, 95)), 2) if all_wait_frames else 0.0,
+            "max_wait_tier0_frames": int(max(tier0_wait_frames)) if tier0_wait_frames else 0,
+            "max_wait_ms": round(int(max(all_wait_frames)) * (1000.0 / fps), 1) if all_wait_frames else 0.0,
+            "max_wait_tier0_ms": round(int(max(tier0_wait_frames)) * (1000.0 / fps), 1) if tier0_wait_frames else 0.0,
             "retry_attempts": tot_retries,
             "retry_helped": tot_retry_helped,
             "retry_rate_pct": round(100.0 * tot_retries / max(1, tot_processed), 2),
@@ -1263,7 +1346,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Controlled occlusion benchmark & live 720p 20 FPS HTTPS replay evaluator.")
     p.add_argument("--videos-dir", required=True, type=Path)
     p.add_argument("--models-dir", required=True, type=Path)
-    p.add_argument("--split", choices=("tuning", "holdout"), default="tuning")
+    p.add_argument("--split", choices=("tuning", "holdout", "extra_holdout"), default="tuning")
     p.add_argument("--clip-subset", choices=("all", "doorway", "classroom"), default="all")
     p.add_argument("--mode", choices=("offline", "live_https"), default="offline")
     p.add_argument(
@@ -1277,6 +1360,9 @@ def main() -> int:
             "a3_stagger_b1",
             "a5_stagger_b1",
             "a3_stagger_b2",
+            "tb_8rps",
+            "tb_9rps",
+            "tb_10rps",
         ),
         default="standard",
     )
@@ -1379,6 +1465,25 @@ def main() -> int:
             "enable_padded_crop_refinement": True,
             "enable_occlusion_track_memory": True,
         }
+    elif args.profile in ("tb_8rps", "tb_9rps", "tb_10rps"):
+        rate = float(args.profile.split("_")[1].replace("rps", ""))
+        patch = {
+            "preset": PRESET_STANDARD,
+            "detector_model": MODEL_SCRFD_500M,
+            "detector_input_size": "640x384",
+            "live_embed_cadence": 3,
+            "det_conf_thresh": 0.45,
+            "match_thresh": 0.45,
+            "gated_low_light_clahe": True,
+            "enable_bounded_retry": True,
+            "enable_track_aware_retry": False,
+            "enable_padded_crop_refinement": False,
+            "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": True,
+            "live_max_embeds_per_frame": 1,
+            "live_embed_budget_per_sec": rate,
+            "live_embed_burst": 2,
+        }
     elif args.profile == "a5_standard":
         patch = {
             "preset": PRESET_STANDARD,
@@ -1396,7 +1501,7 @@ def main() -> int:
             "live_max_embeds_per_frame": 0,
         }
     else:
-        # standard default -> promoted a3_stagger_b1 winner
+        # standard default -> promoted tb_9rps winner (9/s shared token bucket, burst=2, cap=1/frame)
         patch = {
             "preset": PRESET_STANDARD,
             "detector_model": MODEL_SCRFD_500M,
@@ -1411,6 +1516,8 @@ def main() -> int:
             "enable_occlusion_track_memory": True,
             "enable_staggered_refresh": True,
             "live_max_embeds_per_frame": 1,
+            "live_embed_budget_per_sec": 9.0,
+            "live_embed_burst": 2,
         }
 
     if args.mode == "offline":

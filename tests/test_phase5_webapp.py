@@ -591,6 +591,7 @@ def test_live_arcface_cadence_stale_invalidation_and_track_crossings(tmp_path: P
         uncertain_det_thresh=0.50,
         enable_staggered_refresh=False,
         live_max_embeds_per_frame=0,
+        live_embed_budget_per_sec=0.0,
     )
 
     def mk_frame(left_r: int, right_r: int) -> np.ndarray:
