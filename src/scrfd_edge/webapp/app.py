@@ -88,6 +88,13 @@ class SettingsUpdateRequest(BaseModel):
     gated_low_light_clahe: bool | None = None
     low_light_luma_thresh: float | None = Field(default=None, ge=10.0, le=180.0)
     enable_bounded_retry: bool | None = None
+    enable_track_aware_retry: bool | None = None
+    enable_padded_crop_refinement: bool | None = None
+    enable_occlusion_track_memory: bool | None = None
+    enable_staggered_refresh: bool | None = None
+    live_max_embeds_per_frame: int | None = Field(default=None, ge=0, le=16)
+    live_embed_budget_per_sec: float | None = Field(default=None, ge=0.0, le=60.0)
+    live_embed_burst: int | None = Field(default=None, ge=1, le=8)
     event_cooldown_s: float | None = Field(default=None, ge=0.0, le=3600.0)
     store_snapshots: bool | None = None
     snapshot_retention_days: int | None = Field(default=None, ge=0, le=365)
@@ -341,6 +348,13 @@ def create_app(
                 "uncertain_det_thresh",
                 "gated_low_light_clahe",
                 "enable_bounded_retry",
+                "enable_track_aware_retry",
+                "enable_padded_crop_refinement",
+                "enable_occlusion_track_memory",
+                "enable_staggered_refresh",
+                "live_max_embeds_per_frame",
+                "live_embed_budget_per_sec",
+                "live_embed_burst",
             ):
                 if k in PRESETS[preset_name]:
                     updates.setdefault(k, PRESETS[preset_name][k])

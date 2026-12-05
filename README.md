@@ -201,8 +201,8 @@ Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `r
 
 An isolated local **FastAPI + SQLite + CPU FAISS** web application runs directly from a fresh checkout on CPU without requiring the RK3588 NPU or `rknnlite`. It supports one active LAN camera plus uploaded photos and recorded clips using the unified multi-face recognition pipeline (`SCRFD` → 5-landmark similarity alignment → `ArcFace` CPU ONNX → `FAISS IndexFlatIP`).
 
-- **Tested Standard preset (default, ~20 FPS):** **4-thread CPU ONNX FP32 with worker spinning disabled** (`cpu_onnx_fp32`: `intra_op_num_threads=4`, `inter_op_num_threads=1`, `session.intra_op.allow_spinning=0` for both SCRFD and ArcFace), **`SCRFD-500M` at `640×384`** (`det_conf_thresh=0.45`, frozen from the WIDER FACE `0.25 FPPI` knee; `match_thresh=0.45`), **live-only per-track ArcFace refresh cadence `3`** (refreshes immediately on new, reacquired, uncertain, crossing, or gallery-changed tracks; offline analysis and enrollment always embed every frame), **detection-canvas-only gated low-light CLAHE** (`mean_luma < 65`, preserving the original 720p source frame for ArcFace alignment), **rate-capped bounded 2nd-pass `SCRFD-2.5G` retry** (`<= 2/10` frames on runtime-only signals), `cv2.dnn.blobFromImage` tensor preprocessing, and an asynchronous latest-frame JPEG preview encoder thread.
-- **Additional presets & backends:** **Quality Mode** (`preset="quality"`, standalone `SCRFD-2.5G` `640×384` @ `0.45` + gated CLAHE), **High Sensitivity** (`0.28` detect / conservative `0.52` match), and optional **Mali-G610 MC4 PanVK Vulkan FP16/FP32** with automatic GPU → CPU fallback.
+- **Tested Standard preset (default, ~20 FPS):** **4-thread CPU ONNX FP32 with worker spinning disabled** (`cpu_onnx_fp32`: `intra_op_num_threads=4`, `inter_op_num_threads=1`, `session.intra_op.allow_spinning=0` for both SCRFD and ArcFace), **`SCRFD-500M` at `640×384`** (`det_conf_thresh=0.45`, frozen from the WIDER FACE `0.25 FPPI` knee; `match_thresh=0.45`), **live-only staggered fair recognition scheduling with a shared `9.0` embeddings/sec token-bucket budget (`live_embed_budget_per_sec=9.0`, `live_embed_burst=2`, `live_max_embeds_per_frame=1`, `cadence=3`)** (prioritizes new, crossing, reacquired, gallery-changed, and uncertain tracks over stable cadence refreshes, preserves SCRFD-only breathing frames in crowded scenes, enforces caps even when `live_embed_cadence=1`, and never reuses stale identities if a crossing/reacquired/uncached face is deferred; offline analysis and enrollment always embed every frame), **detection-canvas-only gated low-light CLAHE** (`mean_luma < 65`, preserving the original 720p source frame for ArcFace alignment), **bounded 2nd-pass `SCRFD-2.5G` retry** (`enable_bounded_retry=True`, `enable_track_aware_retry=False` in live Standard to avoid crowded-scene latency spikes), **conservative occlusion track memory** (`enable_occlusion_track_memory=True`, withholding degraded embeddings on unbroken confirmed tracks and fusing recent unbroken-track embeddings at the exact same `match_thresh`, immediately wiped on crossings, reacquisition, lost tracks, or gallery changes), `cv2.dnn.blobFromImage` tensor preprocessing, and an asynchronous latest-frame JPEG preview encoder thread.
+- **Additional presets & backends:** **Quality Mode** (`preset="quality"`, standalone `SCRFD-2.5G` `640×384` @ `0.45` + gated CLAHE + bounded full-res 720p padded small-face crop refinement `enable_padded_crop_refinement=True` + occlusion track memory + staggered 1-embed/frame live budget; optional `w600k_r50.onnx` embedder with rebuilt gallery for max occlusion accuracy), **High Sensitivity** (`0.28` detect / conservative `0.52` match), and optional **Mali-G610 MC4 PanVK Vulkan FP16/FP32** with automatic GPU → CPU fallback.
 - **Security & privacy:** Argon2id password hashing, expiring server-side sessions, CSRF headers on all state-changing routes, `admin` vs `operator` RBAC, self-signed LAN HTTPS (`openssl`), admin-configured private LAN-only camera endpoints (credentials masked in API/logs), metadata-only events by default with opt-in retention-bounded snapshots, and local-only storage (`data/`, `models/`, `certs/`, `*.db`, `*.faiss`) excluded from Git.
 
 ### Official WIDER FACE Validation Benchmark (3,226 Images, 4T CPU FP32, Spinning Off)
@@ -225,9 +225,72 @@ Physical-phone capture and controlled streamed-replay results are reported separ
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Physical Honor X9D DroidCam** — PR #5 baseline (`df45d4b`, `500M @ 0.50`) | 151.0 s | 20.41 | **20.17** | **20.16** (`3,045` f, `0` err) | 1.17% | 31.6–62.0 ms p95 | 0.0% | 56.4 / 60.1 °C |
 | **Streamed 720p Replay** — Phase 6 Standard (`500M @ 0.45`, CLAHE, bounded `2.5G`) | 180.1 s | 20.01 | **19.83** | **19.84** (`3,572` f, `0` err) | **0.83%** | **30.0 / 83.3 ms** | **0.87%** | **62.8 / 65.6 °C** |
+| **Streamed 720p Doorway Soak** — Occlusion-Robust Standard (`A3` + `9/s` token bucket, `burst=2`) | 60.0 s | 20.02 | **20.00** | **20.00** (`1,200` f, `0` err) | **0.08%** | **24.8 / 56.0 ms** | 1.17% | 60.1 °C |
 | **Streamed 720p Replay** — Phase 6 Quality Mode (`SCRFD 2.5G @ 0.45`, CLAHE) | 60.1 s | 20.01 | **14.78** | **14.80** (`889` f, `0` err) | 26.12% | 56.3 / 106.8 ms | 0.0% | 79.5 / 82.2 °C |
 
-*Note: Physical-phone live validation on the consolidated Phase 6 Standard/Quality presets is currently pending; the `20.17 FPS` row reflects the verified PR #5 (`df45d4b`) physical Honor X9D soak, and the `19.83 FPS` / `14.78 FPS` rows reflect the Phase 6 720p `20.01 FPS` local HTTP MJPEG streamed replay through the full HTTPS server.*
+*Note: Physical-phone live validation on the consolidated Standard/Quality presets and occlusion-robust updates is pending for the final Honor X9D test round; the `20.17 FPS` row reflects the verified PR #5 (`df45d4b`) physical Honor X9D soak.*
+
+### Occlusion Robustness Evaluation (Up to 50% Coverage — Real & Controlled Separate)
+
+Real-occlusion benchmarks (WIDER FACE & COFW) and deterministic controlled box-area occlusion video replays (`intel-iot-devkit/sample-videos`, strictly disjoint Tuning `2` people / `3` clips vs Holdout `8` people / `5` source clips) are reported strictly separately.
+
+#### 1. Real Occlusions — WIDER FACE Validation (`3,226` images, `39,123` valid GT faces, `640×384 @ 0.45`)
+
+| Annotated Occlusion × Face Size | GT Faces | SCRFD 500M Recall | SCRFD 2.5G Recall | Delta |
+| --- | ---: | ---: | ---: | ---: |
+| `none` × `large (>=96px)` / `medium (32–96px)` / `small (<32px)` | 1,678 / 6,004 / 15,752 | 96.07% / 90.89% / 35.88% | **97.56% / 94.30% / 43.68%** | +1.49 / +3.41 / +7.80 |
+| `partial` × `large` / `medium` / `small` | 104 / 698 / 6,297 | 85.58% / 64.18% / 12.07% | **94.23% / 77.08% / 17.18%** | **+8.65 / +12.90 / +5.11** |
+| `heavy` × `large` / `medium` / `small` | 114 / 998 / 7,478 | 59.65% / 39.08% / 5.96% | **70.18% / 53.91% / 9.01%** | **+10.53 / +14.83 / +3.05** |
+
+#### 2. Real Occlusions — COFW Test (`507` color images, 29-landmark occlusion fraction, `640×384 @ 0.45`)
+
+| Detector | Overall Recall @ IoU 0.50 | `>40–50%` Recall (`n=31`) | `>50%` Recall (`n=49`) | Mean 5-KPS NME (Overall / `>40–50%` / `>50%`) | Infer Med (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **SCRFD 500M** | 99.41% (`504/507`) | 100.00% (`31/31`) | 97.96% (`48/49`) | `0.0752` / `0.0842` / `0.0841` | 19.30 |
+| **SCRFD 2.5G** | **99.61%** (`505/507`) | **100.00%** (`31/31`) | **100.00%** (`49/49`) | **`0.0686` / `0.0802` / `0.0717`** | 51.32 |
+
+#### 3. Controlled Box-Area Occlusion Holdout (`8` disjoint unseen people: `3` enrolled + `5` unenrolled; `5` source clips → `133` generated clips, `13,600` frames)
+
+*Coverage is measured as **box-area coverage** (`overlap(occluder, ref_face_box) / area(ref_face_box)`) across `lower_face`, `eye_region`, `one_sided`, and `moving` placements in both `start_occluded` and `become_occluded` modes.*
+
+| Holdout Evaluation Mode & Candidate | Throughput | `>40–50%` Det Recall | `>40–50%` Enrolled ID (`start` / `become`) | Unenrolled False ID | False Boxes | Swaps |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Offline** — Baseline (`origin/main` Standard) | 25.76 est FPS | 95.5% | 40.2% (`39.2%` / `41.4%`) | **0.00%** | 0 | 0 |
+| **Offline** — Candidate Standard (`500M` + track-aware retry + track memory) | **24.72 est FPS** | **99.6%** (`+4.1`) | **71.8%** (`+31.6`; `62.6%` / `83.9%`) | **0.00%** | 0 | 0 |
+| **Offline** — Quality Mode (`2.5G` + `w600k_mbf` + padded crop + track memory) | 13.82 est FPS | **100.0%** | **78.1%** (`+37.9`; `69.1%` / `89.8%`) | **0.00%** | 0 | 0 |
+| **Offline** — Quality Mode + `w600k_r50` (`2.5G` + rebuilt R50 gallery) | 5.76 est FPS | **100.0%** | **85.4%** (`+45.2`; `82.0%` / `90.0%`) | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Doorway (1–2 faces, `97` clips, `10,635` f)** — Baseline (`A0`) | 17.30 disp FPS (`13.5%` drop, `85.5 ms` p95) | 88.3% / 98.6% | 31.2% / 34.5% (`eye` 2.6% / `lower` 26.4%) | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Doorway (1–2 faces)** — `A3` (track memory only) | 17.01 disp FPS (`14.9%` drop, `83.8 ms` p95) | 87.5% / 98.7% | **62.2% / 69.2%** (`eye` 37.5% / `lower` 51.0%) | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Doorway (1–2 faces)** — `A5` (prior PR #8: `A3` + track-aware `2.5G` retry) | 16.76 disp FPS (`16.2%` drop, `90.7 ms` p95) | 85.7% / 99.9% | 55.0% / 62.5% (`eye` 35.6% / `lower` 38.6%) | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Doorway (1–2 faces)** — `15d8875` (`A3` + per-frame `b=1`) | 17.30 disp FPS (`13.5%` drop, `66.6 ms` p95) | 88.3% / 98.6% | 59.9% / 66.4% (`eye` 35.6% / `lower` 50.3%; `become` 82.3%) | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Doorway (1–2 faces)** — **Standard (`A3` + `9/s` token bucket, `burst=2`)** | **17.70 disp FPS** (`11.5%` drop, **`67.0 ms` p95**, `6.8` ArcFace/s) | **90.3%** / 98.6% (`91.7%` all-bands) | **59.7% / 64.7%** (`lower` **52.0%**, `start` **47.6%**, `become` 75.6%) | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Classroom (4 faces, `33` clips, `2,970` f)** — Baseline (`A0`) | 10.98 disp FPS (`45.1%` drop, `144.5 ms` p95, `15.4` ArcFace/s) | 51.4% / 93.4% (`58.4%` all-bands) | — *(4 unenrolled)* | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Classroom (4 faces)** — `15d8875` (`A3` + per-frame `b=1`) | 13.12 disp FPS (`34.4%` drop, `75.8 ms` p95, `13.1` ArcFace/s) | 60.8% / 93.8% (`68.3%` all-bands) | — *(4 unenrolled)* | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Classroom (4 faces)** — **Standard (`A3` + `9/s` token bucket, `burst=2`, fair aging)** | **15.92 disp FPS** (`20.4%` drop, **`72.9 ms` p95**, **`7.8` ArcFace/s**) | **72.9%** / 93.9% (**`84.6%`** all-bands) | — *(4 unenrolled)* | **0.00%** | 0 | 0 |
+| **Live 20 FPS HTTPS — Extra Holdout (`driver-action-recognition`, 4 new unseen people, `99` clips)** — Baseline (`A0`) | 16.32 disp FPS (`18.4%` drop, `87.3 ms` p95) | 79.2% / 95.7% (`81.4%` all-bands) | 5.9% / 7.2% (`eye` 0.0% / `lower` 5.9%) | **0.00%** | — | 0 |
+| **Live 20 FPS HTTPS — Extra Holdout (4 new unseen people)** — **Standard (`A3` + `9/s` token bucket)** | **17.08 disp FPS** (`14.6%` drop, **`74.6 ms` p95**, `6.7` ArcFace/s) | **83.5%** / 94.8% (**`86.7%`** all-bands) | **24.9% / 28.2%** (`eye` 4.9% / `lower` **36.8%**) | **0.00%** | — | 0 |
+
+*Note: On steady 1–2 face doorway streams (`60s` continuous HTTPS soak above), the promoted Standard preset (`A3` + `9/s` token bucket, `burst=2`) sustains **`20.00` unique displayed FPS** (`0.08%` drops, `24.8 / 56.0 ms` med/p95). True per-track `start_occluded` scoring on Doorway Holdout (`48` enrolled + `16` unenrolled tracks across all occluded bands): **`43/48` (`89.6%`) identified within 2s**, **`44/48` (`91.7%`) ever identified**, **`4/48` stayed Unknown**, **`0` wrong names**; in `>40–50%` (`12` enrolled tracks): **`8/12` identified within 2s**, `9/12` ever, `3/12` stayed Unknown, `0` wrong names (`eye_region`: `1/3` <=2s, `lower_face`: **`2/3`** <=2s). On Extra Holdout (`32` enrolled + `32` unenrolled `start_occluded` tracks): `22/32` <=2s (`26/32` ever, `6/32` Unknown, `0` wrong) vs Baseline `19/32` <=2s (`24/32` ever, `8/32` Unknown, `0` wrong). Offline `w600k_r50` recovers `3/3` Holdout `lower_face` tracks at `>40–50%` while `2/3` `eye_region` tracks remain below `0.45` even for R50.*
+
+#### Reproducible Benchmark Commands
+
+```bash
+# 1. WIDER FACE validation with occlusion x size breakdown
+.venv-app/bin/python scripts/benchmark_widerface.py \
+  --wider-dir /path/to/widerface --model models/scrfd_500m_bnkps_640x384.onnx \
+  --input-size 640x384 --out-json outputs/wider_500m_occ.json
+
+# 2. COFW real-occlusion test (507 images; extract COFW_test_color.mat once via --mat-path)
+.venv-app/bin/python scripts/benchmark_cofw.py \
+  --cache-dir /path/to/cofw/cache --model models/scrfd_500m_bnkps_640x384.onnx \
+  --input-size 640x384 --conf-thresh 0.45 --out-json outputs/cofw_500m.json
+
+# 3. Controlled box-area occlusion replay (offline or actual live 720p 20 FPS HTTPS app)
+.venv-app/bin/python scripts/benchmark_occlusion.py \
+  --videos-dir /path/to/intel_sample_videos --models-dir models \
+  --split holdout --mode live_https --profile standard --fps 20.0 \
+  --out-json outputs/live_https_holdout_standard.json
+```
 
 ### Setup & Launch (Fresh Checkout, CPU-Only — No NPU Required)
 

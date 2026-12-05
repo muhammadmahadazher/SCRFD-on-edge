@@ -585,7 +585,14 @@ def test_live_arcface_cadence_stale_invalidation_and_track_crossings(tmp_path: P
     emb = CountingEmbedder()
     pipe = RecognitionPipeline(detector_manager=det_mgr, embedder=emb, gallery_store=gstore)
     tracker = PerTrackTemporalMemory(iou_threshold=0.3, max_missed_frames=2)
-    settings = PipelineSettings(det_conf_thresh=0.30, match_thresh=0.45, uncertain_det_thresh=0.50)
+    settings = PipelineSettings(
+        det_conf_thresh=0.30,
+        match_thresh=0.45,
+        uncertain_det_thresh=0.50,
+        enable_staggered_refresh=False,
+        live_max_embeds_per_frame=0,
+        live_embed_budget_per_sec=0.0,
+    )
 
     def mk_frame(left_r: int, right_r: int) -> np.ndarray:
         fr = np.zeros((640, 640, 3), dtype=np.uint8)

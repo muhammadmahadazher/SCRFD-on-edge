@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import threading
 import time
@@ -16,8 +17,8 @@ import numpy as np
 from ..align import align_face
 from ..backends import NcnnVulkanBackend, OnnxCpuBackend, SCRFDBackend
 from ..consistency import compute_box_iou
-from ..decoder import Detection, decode_scrfd_outputs
-from ..embedder import FaceEmbedder
+from ..decoder import Detection, decode_scrfd_outputs, nms_boxes
+from ..embedder import FaceEmbedder, l2_normalize
 from ..gallery import LABEL_NO_FACE, LABEL_UNKNOWN, OUTCOME_MATCH, OUTCOME_UNKNOWN
 from ..tracking import CausalFaceTracker, compute_similarity_landmark_instability
 from ..preprocess import (
@@ -57,7 +58,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "uncertain_det_thresh": 0.50,
         "gated_low_light_clahe": True,
         "enable_bounded_retry": True,
-        "description": "Calibrated ~20 FPS default (500M @ 0.45 WIDER 0.25-FPPI knee, gated low-light CLAHE, bounded 2.5G retry).",
+        "enable_track_aware_retry": False,
+        "enable_padded_crop_refinement": False,
+        "enable_occlusion_track_memory": True,
+        "enable_staggered_refresh": True,
+        "live_max_embeds_per_frame": 1,
+        "live_embed_budget_per_sec": 9.0,
+        "live_embed_burst": 2,
+        "description": "Calibrated ~20 FPS default (500M @ 0.45, gated low-light CLAHE, bounded 2.5G retry, occlusion track memory, staggered fair 9/s token-bucket budget with burst=2 and 1-embed/frame cap).",
     },
     PRESET_HIGH_SENSITIVITY: {
         "detector_model": MODEL_SCRFD_500M,
@@ -66,7 +74,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "uncertain_det_thresh": 0.50,
         "gated_low_light_clahe": True,
         "enable_bounded_retry": True,
-        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE and conservative match (>=0.52).",
+        "enable_track_aware_retry": False,
+        "enable_padded_crop_refinement": False,
+        "enable_occlusion_track_memory": True,
+        "enable_staggered_refresh": True,
+        "live_max_embeds_per_frame": 1,
+        "live_embed_budget_per_sec": 9.0,
+        "live_embed_burst": 2,
+        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE, fair 9/s live budget, and conservative match (>=0.52).",
     },
     PRESET_QUALITY: {
         "detector_model": MODEL_SCRFD_25G,
@@ -75,7 +90,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "uncertain_det_thresh": 0.50,
         "gated_low_light_clahe": True,
         "enable_bounded_retry": False,
-        "description": "Higher-accuracy SCRFD 2.5G primary detector (+4.2 Medium / +8.2 Hard WIDER AP, ~16 FPS).",
+        "enable_track_aware_retry": True,
+        "enable_padded_crop_refinement": True,
+        "enable_occlusion_track_memory": True,
+        "enable_staggered_refresh": True,
+        "live_max_embeds_per_frame": 1,
+        "live_embed_budget_per_sec": 9.0,
+        "live_embed_burst": 2,
+        "description": "Higher-accuracy SCRFD 2.5G primary detector with padded 720p small-face refinement, occlusion track memory, and fair 9/s live budget (~14 FPS).",
     },
 }
 
@@ -106,6 +128,13 @@ class PipelineSettings:
     gated_low_light_clahe: bool = True
     low_light_luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH
     enable_bounded_retry: bool = True
+    enable_track_aware_retry: bool = False
+    enable_padded_crop_refinement: bool = False
+    enable_occlusion_track_memory: bool = True
+    enable_staggered_refresh: bool = True
+    live_max_embeds_per_frame: int = 1
+    live_embed_budget_per_sec: float = 9.0
+    live_embed_burst: int = 2
     preset: str = PRESET_STANDARD
     event_cooldown_s: float = 15.0
     store_snapshots: bool = False
@@ -129,6 +158,8 @@ class FaceResult:
     landmark_instability: float | None = None
     embedding_fresh: bool = True
     refresh_reason: str = "every_frame"
+    embed_trigger_reason: str | None = None
+    wait_frames: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +177,8 @@ class FaceResult:
             ),
             "embedding_fresh": self.embedding_fresh,
             "refresh_reason": self.refresh_reason,
+            "embed_trigger_reason": self.embed_trigger_reason,
+            "wait_frames": self.wait_frames,
         }
 
 
@@ -166,6 +199,8 @@ class FrameAnalysis:
     retry_attempted: bool = False
     retry_helped: bool = False
     retry_reason: str | None = None
+    crop_refinement_attempted: bool = False
+    crop_refinement_helped: bool = False
 
     @property
     def has_faces(self) -> bool:
@@ -178,6 +213,7 @@ class TrackTemporalState:
     last_frame_idx: int
     last_bbox: np.ndarray
     last_landmarks: np.ndarray
+    first_frame_idx: int = 0
     recent_labels: list[str] = field(default_factory=list)
     recent_match_scores: list[float] = field(default_factory=list)
     last_alert_ts: float = 0.0
@@ -189,8 +225,19 @@ class TrackTemporalState:
     cached_match_score: float | None = None
     cached_gallery_version: int = -1
     frames_since_embed: int = 0
+    frames_waiting_for_embed: int = 0
+    stagger_phase_applied: bool = False
     last_embed_frame_idx: int = -999999
     fresh_confirmation_count: int = 0
+    # Conservative occlusion-robust track identity memory (wiped on crossing/reacquisition/gallery change)
+    confirmed_person_id: int | None = None
+    confirmed_label: str | None = None
+    confirmed_score: float | None = None
+    confirmed_gallery_version: int = -1
+    reliable_match_streak: int = 0
+    occlusion_hold_frames: int = 0
+    last_step_iou: float = 1.0
+    recent_embeddings: list[np.ndarray] = field(default_factory=list)
 
     def invalidate_cache(self) -> None:
         self.cached_outcome = None
@@ -199,6 +246,82 @@ class TrackTemporalState:
         self.cached_match_score = None
         self.cached_gallery_version = -1
         self.frames_since_embed = 0
+        self.frames_waiting_for_embed = 0
+        self.stagger_phase_applied = False
+        self.confirmed_person_id = None
+        self.confirmed_label = None
+        self.confirmed_score = None
+        self.confirmed_gallery_version = -1
+        self.reliable_match_streak = 0
+        self.occlusion_hold_frames = 0
+        self.recent_embeddings.clear()
+
+
+def _merge_detections_nms(
+    primary: Sequence[Detection],
+    extra: Sequence[Detection],
+    nms_thresh: float = 0.40,
+) -> list[Detection]:
+    combined = list(primary) + list(extra)
+    if len(combined) <= 1:
+        return combined
+    boxes = np.stack([d.bbox for d in combined], axis=0).astype(np.float32)
+    scores = np.asarray([float(d.score) for d in combined], dtype=np.float32)
+    keep = nms_boxes(boxes, scores, iou_threshold=nms_thresh)
+    return [combined[i] for i in keep]
+
+
+def _filter_track_continuity_dets(
+    candidates: Sequence[Detection],
+    active_track_boxes: Sequence[np.ndarray],
+    *,
+    base_conf: float,
+    continuity_conf: float = 0.28,
+    min_iou: float = 0.30,
+) -> list[Detection]:
+    """Accept global detections >= base_conf, plus [continuity_conf, base_conf) ONLY on active tracks."""
+    kept: list[Detection] = []
+    for d in candidates:
+        sc = float(d.score)
+        if sc >= base_conf:
+            kept.append(d)
+        elif sc >= continuity_conf and active_track_boxes:
+            if any(compute_box_iou(d.bbox, tb) >= min_iou for tb in active_track_boxes):
+                kept.append(d)
+    return kept
+
+
+def assess_embedding_quality(
+    det: Detection,
+    aligned_bgr: np.ndarray,
+    instab: float | None,
+) -> tuple[bool, str]:
+    """Classify whether a face detection + aligned crop is reliable for confirming/updating identity."""
+    if float(det.score) < 0.58:
+        return False, "low_det_score"
+    if instab is not None and float(instab) > 0.08:
+        return False, "high_landmark_instability"
+    kps = np.asarray(det.landmarks, dtype=np.float32)
+    if kps.shape != (5, 2):
+        return False, "invalid_landmarks"
+    # Geometric sanity: left_eye left of right_eye, eyes above nose above mouth
+    iod = float(np.linalg.norm(kps[1] - kps[0]))
+    if iod < 8.0 or kps[0, 0] >= kps[1, 0]:
+        return False, "degenerate_eyes"
+    eye_y = 0.5 * float(kps[0, 1] + kps[1, 1])
+    mouth_y = 0.5 * float(kps[3, 1] + kps[4, 1])
+    nose_y = float(kps[2, 1])
+    if not (eye_y < nose_y < mouth_y):
+        return False, "inverted_vertical_landmarks"
+    eye_to_mouth = mouth_y - eye_y
+    if not (0.45 * iod <= eye_to_mouth <= 2.2 * iod):
+        return False, "distorted_aspect"
+    # Aligned crop sharpness sanity
+    gray = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2GRAY)
+    sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if sharp < 12.0:
+        return False, "blurry_crop"
+    return True, "reliable"
 
 
 def _boxes_crossing_or_close(a: np.ndarray, b: np.ndarray, iou_thresh: float = 0.05, dist_ratio: float = 1.15) -> bool:
@@ -224,11 +347,26 @@ class PerTrackTemporalMemory:
         self._tracker = CausalFaceTracker(iou_threshold=self.iou_threshold, max_missed_frames=self.max_missed_frames)
         self._tracks: dict[int, TrackTemporalState] = {}
         self._frame_idx = 0
+        self._stagger_cursor = 0
+        self._bucket_tokens: float = 0.0
+        self._bucket_last_ts: float | None = None
 
     def reset(self) -> None:
         self._tracker = CausalFaceTracker(iou_threshold=self.iou_threshold, max_missed_frames=self.max_missed_frames)
         self._tracks.clear()
         self._frame_idx = 0
+        self._stagger_cursor = 0
+        self._bucket_tokens = 0.0
+        self._bucket_last_ts = None
+
+    def get_recent_track_boxes(self, max_age: int = 3) -> list[np.ndarray]:
+        """Return boxes of active tracks seen within the last max_age frames (runtime-only)."""
+        fidx = self._frame_idx
+        return [
+            st.last_bbox.copy()
+            for st in self._tracks.values()
+            if 0 < (fidx - st.last_frame_idx) <= max_age
+        ]
 
     def step(
         self,
@@ -248,7 +386,10 @@ class PerTrackTemporalMemory:
         for tid in expired_ids:
             del self._tracks[tid]
 
-        # Detect multi-track assignment ambiguity BEFORE tracker update
+        # Detect multi-track assignment ambiguity BEFORE tracker update.
+        # Only count competing tracks if at least two of them actually co-existed on the
+        # same frame (overlapping lifespans) so a single person's prior broken track fragment
+        # cannot falsely trigger a crossing with itself.
         ambiguous_prev_tracks: set[int] = set()
         det_has_ambiguous_match: list[bool] = []
         for det in detections:
@@ -258,7 +399,18 @@ class PerTrackTemporalMemory:
                 if compute_box_iou(det.bbox, st.last_bbox) >= 0.10
                 or _boxes_crossing_or_close(det.bbox, st.last_bbox, iou_thresh=0.10, dist_ratio=0.95)
             ]
+            has_coexisting_pair = False
             if len(competing) >= 2:
+                for ci in range(len(competing)):
+                    sa = self._tracks[competing[ci]]
+                    for cj in range(ci + 1, len(competing)):
+                        sb = self._tracks[competing[cj]]
+                        if max(sa.first_frame_idx, sb.first_frame_idx) <= min(sa.last_frame_idx, sb.last_frame_idx):
+                            has_coexisting_pair = True
+                            break
+                    if has_coexisting_pair:
+                        break
+            if has_coexisting_pair:
                 det_has_ambiguous_match.append(True)
                 ambiguous_prev_tracks.update(competing)
             else:
@@ -292,11 +444,13 @@ class PerTrackTemporalMemory:
                     last_frame_idx=fidx,
                     last_bbox=det.bbox.copy(),
                     last_landmarks=det.landmarks.copy(),
+                    first_frame_idx=fidx,
                 )
                 self._tracks[tid] = st
             else:
                 if (fidx - st.last_frame_idx) > 1:
                     is_reacquired = True
+                st.last_step_iou = float(compute_box_iou(det.bbox, st.last_bbox))
                 st.last_frame_idx = fidx
                 st.last_bbox = det.bbox.copy()
                 st.last_landmarks = det.landmarks.copy()
@@ -355,6 +509,175 @@ class PerTrackTemporalMemory:
             return None
         return (st.cached_outcome, st.cached_label, st.cached_person_id, st.cached_match_score)
 
+    def plan_frame_refreshes(
+        self,
+        dets: Sequence[Detection],
+        track_assignments: Sequence[tuple[int | None, float | None, bool, bool, bool]],
+        *,
+        cadence: int,
+        gallery_version: int,
+        uncertain_thresh: float,
+        staggered: bool = False,
+        max_embeds_per_frame: int = 0,
+        budget_per_sec: float = 0.0,
+        burst_capacity: int = 2,
+        now_ts: float | None = None,
+    ) -> list[tuple[bool, str, bool]]:
+        """Decide per-face (run_embed, refresh_reason, allow_cache) with fair scheduling and optional time/frame budgets.
+
+        Safety invariants:
+        - Live cadence == 1 still obeys active per-frame or time-based budgets (never bypasses the cap).
+        - Crossing, reacquisition, lost-track, and gallery-change ALWAYS invalidate cached & confirmed state.
+        - Tier 0 (new/reacquired/crossing/gallery_changed/cache_empty/cache_expired) NEVER reuses a stale identity;
+          if deferred by budget, it outputs Unknown and is prioritized on the very next frame.
+        - Time-based budget (budget_per_sec > 0) uses a shared token bucket with a short burst reserve for Tier 0
+          (new/reacquired/crossing/gallery_changed) while keeping steady-state rate bounded and leaving SCRFD-only frames.
+        - Chronically uncertain detections only preempt stable tracks if frames_since_embed >= 2 so they cannot starve peers.
+        """
+        budget_active = bool(staggered or max_embeds_per_frame > 0 or budget_per_sec > 0.0)
+        if cadence <= 1 and not budget_active:
+            return [(True, "every_frame", False) for _ in dets]
+
+        # Scale anti-staleness expiry safely when a time-based budget paces multi-face scenes
+        if budget_per_sec > 0.0:
+            cycle_frames = int(math.ceil(2.5 * max(1, len(dets)) * (20.0 / max(1.0, float(budget_per_sec)))))
+            max_defer_age = min(30, max(cadence * 4, cycle_frames, 15))
+        else:
+            max_defer_age = max(cadence * 3, 9)
+
+        # Classify every detection without mutating frames_since_embed yet
+        entries: list[tuple[int, bool, str, int]] = []  # (idx, need_refresh, reason, tier)
+        for idx, (det, (tid, _instab, is_new, is_reacq, is_cross)) in enumerate(zip(dets, track_assignments)):
+            uncertain = bool(det.score < uncertain_thresh)
+            if tid is None:
+                entries.append((idx, True, "every_frame", 0))
+                continue
+            st = self._tracks.get(tid)
+            if st is None or is_new:
+                entries.append((idx, True, "new_track", 0))
+                continue
+            if is_reacq:
+                st.invalidate_cache()
+                entries.append((idx, True, "reacquired_track", 0))
+                continue
+            if is_cross:
+                st.invalidate_cache()
+                entries.append((idx, True, "ambiguous_crossing", 0))
+                continue
+            if st.cached_gallery_version != -1 and st.cached_gallery_version != gallery_version:
+                st.invalidate_cache()
+                entries.append((idx, True, "gallery_changed", 0))
+                continue
+            if st.cached_label is None or st.cached_outcome is None:
+                entries.append((idx, True, "cache_empty", 0))
+                continue
+            if budget_active and st.frames_since_embed >= max_defer_age:
+                st.invalidate_cache()
+                entries.append((idx, True, "cache_expired", 0))
+                continue
+            if uncertain:
+                entries.append((idx, True, "uncertain_detection", 1))
+                continue
+            if cadence <= 1:
+                entries.append((idx, True, "every_frame", 2))
+                continue
+            if st.frames_since_embed >= cadence:
+                entries.append((idx, True, "cadence_refresh", 2))
+                continue
+            entries.append((idx, False, "cached", 99))
+
+        # Fast legacy path when staggering, per-frame cap, and time-based budget are all disabled
+        if not budget_active:
+            plan: list[tuple[bool, str, bool]] = []
+            for idx, need, reason, _tier in entries:
+                tid = track_assignments[idx][0]
+                if not need and tid is not None:
+                    st = self._tracks.get(tid)
+                    if st is not None:
+                        st.frames_since_embed += 1
+                    plan.append((False, "cached", True))
+                else:
+                    plan.append((True, reason, False))
+            return plan
+
+        # Refill shared time-based token bucket once per frame if enabled
+        burst_cap = max(1, int(burst_capacity))
+        if budget_per_sec > 0.0:
+            now = time.monotonic() if now_ts is None else float(now_ts)
+            if self._bucket_last_ts is None:
+                self._bucket_tokens = float(burst_cap)
+                self._bucket_last_ts = now
+            else:
+                dt = max(0.0, min(1.0, now - self._bucket_last_ts))
+                self._bucket_tokens = min(float(burst_cap), self._bucket_tokens + dt * float(budget_per_sec))
+                self._bucket_last_ts = now
+
+        cap = int(max_embeds_per_frame) if max_embeds_per_frame > 0 else len(dets)
+        stable_cap = 1 if staggered else cap
+
+        refresh_candidates: list[tuple[int, int, int, float, int, str]] = []
+        uncertain_age_bonus = max(cadence + 2, 5)
+        for idx, need, reason, tier in entries:
+            if not need:
+                continue
+            tid = track_assignments[idx][0]
+            st = self._tracks.get(tid) if tid is not None else None
+            wait_age = int(st.frames_waiting_for_embed) if st is not None else 0
+            stale_age = int(st.frames_since_embed) if st is not None else 0
+            # Tier 0 (uncached/new/crossing/reacquired/gallery_changed) ALWAYS preempts cached tracks.
+            # Among cached tracks (Tier 1 uncertain + Tier 2 stable), use fair priority aging:
+            # uncertain tracks get an age bonus (+cadence+2) so they refresh sooner without starving peers.
+            if tier == 0:
+                sched_group = 0
+                priority_score = -(wait_age * 10 + stale_age)
+            else:
+                sched_group = 1
+                bonus = uncertain_age_bonus if tier == 1 else 0
+                priority_score = -(stale_age + bonus)
+            refresh_candidates.append((sched_group, priority_score, -wait_age, -float(dets[idx].score), idx, reason))
+        refresh_candidates.sort()
+
+        selected: set[int] = set()
+        stable_selected = 0
+        # Tier 0 (new/reacquired/crossing/gallery_changed) gets short burst headroom down to -(burst_cap - 1)
+        urgent_floor = 1.0 - float(burst_cap)
+        for sched_group, _p, _w, _sc, idx, reason in refresh_candidates:
+            if len(selected) >= cap:
+                break
+            is_stable = reason in ("cadence_refresh", "every_frame")
+            if is_stable and stable_selected >= stable_cap:
+                continue
+            if budget_per_sec > 0.0:
+                min_tokens = urgent_floor if sched_group == 0 else 1.0
+                if self._bucket_tokens < min_tokens:
+                    continue
+                self._bucket_tokens -= 1.0
+            selected.add(idx)
+            if is_stable:
+                stable_selected += 1
+
+        plan = []
+        for idx, need, reason, tier in entries:
+            tid = track_assignments[idx][0]
+            st = self._tracks.get(tid) if tid is not None else None
+            if not need:
+                if st is not None:
+                    st.frames_since_embed += 1
+                plan.append((False, "cached", True))
+            elif idx in selected:
+                plan.append((True, reason, False))
+            else:
+                # Deferred by per-frame cap, time-based budget, or stable-refresh staggering
+                if st is not None:
+                    st.frames_waiting_for_embed += 1
+                    st.frames_since_embed += 1
+                if tier == 0:
+                    # NEVER serve stale identity for uncached/crossing/reacquired/gallery-changed tracks!
+                    plan.append((False, "budget_deferred_uncached", False))
+                else:
+                    plan.append((False, "budget_deferred_cached", True))
+        return plan
+
     def update_fresh_identity(
         self,
         track_id: int,
@@ -364,6 +687,8 @@ class PerTrackTemporalMemory:
         person_id: int | None,
         match_score: float | None,
         gallery_version: int,
+        count_as_fresh: bool = True,
+        stagger_cadence: int = 0,
     ) -> None:
         st = self._tracks.get(track_id)
         if st is None:
@@ -373,9 +698,27 @@ class PerTrackTemporalMemory:
         st.cached_person_id = person_id
         st.cached_match_score = match_score
         st.cached_gallery_version = int(gallery_version)
-        st.frames_since_embed = 1
+        st.frames_waiting_for_embed = 0
+        if stagger_cadence > 1 and not st.stagger_phase_applied:
+            # Spread initial cadence phase across [0, 1, ..., cadence-1] so co-entering tracks
+            # never refresh on the same frame once stable.
+            slot = self._stagger_cursor % int(stagger_cadence)
+            self._stagger_cursor += 1
+            # slot=0 -> frames_since_embed=1 (refresh in cadence frames)
+            # slot=1 -> frames_since_embed=0 (refresh in cadence+1 frames)
+            # slot=2 -> frames_since_embed=2 (refresh in cadence-1 frames, >=2)
+            if slot == 0:
+                st.frames_since_embed = 1
+            elif slot == 1:
+                st.frames_since_embed = 0
+            else:
+                st.frames_since_embed = min(int(stagger_cadence) - 1, 2)
+            st.stagger_phase_applied = True
+        else:
+            st.frames_since_embed = 1
         st.last_embed_frame_idx = self._frame_idx - 1
-        st.fresh_confirmation_count += 1
+        if count_as_fresh:
+            st.fresh_confirmation_count += 1
         st.recent_labels.append(label)
         if len(st.recent_labels) > 10:
             st.recent_labels.pop(0)
@@ -383,6 +726,100 @@ class PerTrackTemporalMemory:
             st.recent_match_scores.append(float(match_score))
             if len(st.recent_match_scores) > 10:
                 st.recent_match_scores.pop(0)
+
+    def resolve_occlusion_aware_identity(
+        self,
+        track_id: int,
+        *,
+        fresh_embedding: np.ndarray,
+        fresh_outcome: str,
+        fresh_label: str,
+        fresh_person_id: int | None,
+        fresh_score: float | None,
+        is_reliable: bool,
+        is_crossing: bool,
+        is_reacquired: bool,
+        gallery_version: int,
+        gallery_store: Any,
+        match_thresh: float,
+        max_hold_frames: int = 60,
+    ) -> tuple[str, str, int | None, float | None, bool, str | None]:
+        """Conservative track-level identity resolution around occlusion.
+
+        Safety invariants:
+        - Crossing, reacquisition, lost track, or gallery change wipes all history first.
+        - Never lowers match_thresh to confirm a new identity (zero false-ID relaxation).
+        - Withholds degraded embeddings from overwriting a reliably confirmed unbroken track
+          unless the fresh embedding matches a DIFFERENT person above match_thresh.
+        - On unbroken tracks without a single-frame match, tries L2-normalized rolling mean
+          of recent fresh embeddings from the same track at the exact same match_thresh.
+        Returns: (outcome, label, person_id, match_score, counts_as_fresh, note).
+        """
+        st = self._tracks.get(track_id)
+        if st is None or is_crossing or is_reacquired:
+            return fresh_outcome, fresh_label, fresh_person_id, fresh_score, True, None
+
+        if st.confirmed_gallery_version != -1 and st.confirmed_gallery_version != gallery_version:
+            st.invalidate_cache()
+
+        # Maintain rolling buffer of recent fresh embeddings on this unbroken track.
+        # On an already-confirmed track, avoid polluting the buffer with degraded embeddings.
+        if st.confirmed_person_id is None or is_reliable or fresh_outcome == OUTCOME_MATCH:
+            st.recent_embeddings.append(l2_normalize(fresh_embedding))
+            if len(st.recent_embeddings) > 5:
+                st.recent_embeddings.pop(0)
+
+        # Case 1: Fresh single-frame match above conservative match_thresh
+        if fresh_outcome == OUTCOME_MATCH and fresh_person_id is not None:
+            st.occlusion_hold_frames = 0
+            if is_reliable and fresh_score is not None and float(fresh_score) >= max(match_thresh, 0.48):
+                if st.confirmed_person_id == fresh_person_id:
+                    st.reliable_match_streak += 1
+                    st.confirmed_score = max(float(st.confirmed_score or 0.0), float(fresh_score))
+                else:
+                    st.reliable_match_streak = 1
+                    st.confirmed_person_id = fresh_person_id
+                    st.confirmed_label = fresh_label
+                    st.confirmed_score = float(fresh_score)
+                    st.confirmed_gallery_version = int(gallery_version)
+            return fresh_outcome, fresh_label, fresh_person_id, fresh_score, True, None
+
+        # Case 2: Single frame fell below match_thresh -> try unbroken-track multi-frame mean at SAME threshold
+        if len(st.recent_embeddings) >= 2:
+            mean_vec = l2_normalize(np.mean(np.stack(st.recent_embeddings, axis=0), axis=0))
+            fused_match = gallery_store.query(mean_vec, threshold=match_thresh)
+            if fused_match.outcome == OUTCOME_MATCH and fused_match.person_id is not None:
+                st.occlusion_hold_frames = 0
+                return (
+                    OUTCOME_MATCH,
+                    fused_match.label,
+                    fused_match.person_id,
+                    fused_match.score,
+                    True,
+                    "track_emb_fusion",
+                )
+
+        # Case 3: Reliably confirmed unbroken track hit by occlusion/degradation -> withhold overwrite conservatively
+        if (
+            st.confirmed_person_id is not None
+            and st.confirmed_label is not None
+            and st.reliable_match_streak >= 2
+            and st.confirmed_gallery_version == gallery_version
+            and st.last_step_iou >= 0.40
+            and st.occlusion_hold_frames < max_hold_frames
+            and (not is_reliable or (fresh_score is not None and float(fresh_score) >= 0.15))
+        ):
+            st.occlusion_hold_frames += 1
+            return (
+                OUTCOME_MATCH,
+                st.confirmed_label,
+                st.confirmed_person_id,
+                st.confirmed_score,
+                False,
+                "occlusion_hold",
+            )
+
+        return fresh_outcome, fresh_label, fresh_person_id, fresh_score, True, None
 
     def should_emit_alert(self, track_id: int, alert_key: str, now_ts: float, cooldown_s: float) -> bool:
         st = self._tracks.get(track_id)
@@ -435,6 +872,18 @@ class BoundedRetryController:
         self._last_retry_fidx = -999999
         self._last_probe_fidx = -999999
         self._recent_retries: deque[int] = deque()
+        self._last_crop_fidx = -999999
+        self._recent_crops: deque[int] = deque()
+
+    def allow_padded_crop(self, max_per_window: int = 2, min_gap: int = 2) -> bool:
+        fidx = self._frame_idx
+        while self._recent_crops and (fidx - self._recent_crops[0]) >= self.window_frames:
+            self._recent_crops.popleft()
+        if len(self._recent_crops) < max_per_window and (fidx - self._last_crop_fidx) >= min_gap:
+            self._last_crop_fidx = fidx
+            self._recent_crops.append(fidx)
+            return True
+        return False
 
     def evaluate(
         self,
@@ -446,6 +895,8 @@ class BoundedRetryController:
         mean_luma: float,
         thumb: np.ndarray,
         luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH,
+        active_track_boxes: Sequence[np.ndarray] = (),
+        track_aware: bool = False,
     ) -> str | None:
         fidx = self._frame_idx
         self._frame_idx += 1
@@ -458,26 +909,40 @@ class BoundedRetryController:
         while self._recent_retries and (fidx - self._recent_retries[0]) >= self.window_frames:
             self._recent_retries.popleft()
 
+        eff_max = max(self.max_retries_per_window, 3) if track_aware else self.max_retries_per_window
         budget_ok = (
-            len(self._recent_retries) < self.max_retries_per_window
+            len(self._recent_retries) < eff_max
             and (fidx - self._last_retry_fidx) >= self.min_gap_frames
         )
 
+        # Track-aware missing-track check works even when OTHER faces in the frame were detected!
+        has_missing_track = False
+        if track_aware and active_track_boxes:
+            for tb in active_track_boxes:
+                if not any(compute_box_iou(d.bbox, tb) >= 0.25 for d in primary_dets):
+                    has_missing_track = True
+                    break
+
         reason: str | None = None
-        if len(primary_dets) == 0:
-            if budget_ok:
-                if 0 < self._frames_since_face <= 2:
+        if budget_ok:
+            if len(primary_dets) == 0:
+                if 0 < self._frames_since_face <= (3 if track_aware else 2) or has_missing_track:
                     reason = "track_lost"
-                elif self.subthresh_floor <= raw_max_score < conf_thresh:
+                elif (0.16 if track_aware else self.subthresh_floor) <= raw_max_score < conf_thresh:
                     reason = "subthresh_candidate"
                 elif (mean_luma < luma_thresh or motion_mad > self.motion_mad_thresh) and (
                     fidx - self._last_probe_fidx
                 ) >= self.probe_gap_frames:
                     reason = "dim_or_motion_probe"
-        else:
-            max_det = max(float(d.score) for d in primary_dets)
-            if max_det < uncertain_thresh and budget_ok:
-                reason = "uncertain_box"
+            elif has_missing_track:
+                reason = "missing_active_track"
+            else:
+                if track_aware:
+                    if min(float(d.score) for d in primary_dets) < uncertain_thresh:
+                        reason = "weak_box"
+                else:
+                    if max(float(d.score) for d in primary_dets) < uncertain_thresh:
+                        reason = "uncertain_box"
 
         if reason is not None:
             self._last_retry_fidx = fidx
@@ -813,6 +1278,97 @@ class RecognitionPipeline:
         self.gallery_store = gallery_store
         self._embed_lock = threading.Lock()
 
+    def _run_padded_crop_refinement(
+        self,
+        bgr_image: np.ndarray,
+        dets: list[Detection],
+        active_track_boxes: Sequence[np.ndarray],
+        *,
+        in_size: tuple[int, int],
+        conf_thresh: float,
+        nms_thresh: float,
+        apply_clahe: bool,
+        retry_controller: BoundedRetryController | None,
+    ) -> tuple[list[Detection], bool, bool]:
+        """Run a bounded padded full-res crop pass for ONE small/medium weak or missing track."""
+        if not active_track_boxes:
+            return dets, False, False
+
+        # Pick highest-priority small/medium (<96px min side) missing or weak (<0.62) active track
+        target_box: np.ndarray | None = None
+        for tb in active_track_boxes:
+            bw = float(tb[2] - tb[0])
+            bh = float(tb[3] - tb[1])
+            if min(bw, bh) >= 96.0 or min(bw, bh) < 12.0:
+                continue
+            matched = [d for d in dets if compute_box_iou(d.bbox, tb) >= 0.25]
+            if not matched:
+                target_box = tb
+                break
+            if max(float(d.score) for d in matched) < 0.62 and target_box is None:
+                target_box = tb
+
+        if target_box is None:
+            return dets, False, False
+        if retry_controller is not None and not retry_controller.allow_padded_crop(max_per_window=2, min_gap=2):
+            return dets, False, False
+
+        h_img, w_img = bgr_image.shape[:2]
+        bw = float(target_box[2] - target_box[0])
+        bh = float(target_box[3] - target_box[1])
+        cx = 0.5 * float(target_box[0] + target_box[2])
+        cy = 0.5 * float(target_box[1] + target_box[3])
+        crop_w = max(280.0, bw * 3.2)
+        crop_h = max(168.0, bh * 2.8)
+        x1 = max(0, int(round(cx - 0.5 * crop_w)))
+        y1 = max(0, int(round(cy - 0.5 * crop_h)))
+        x2 = min(w_img, int(round(cx + 0.5 * crop_w)))
+        y2 = min(h_img, int(round(cy + 0.5 * crop_h)))
+        if (x2 - x1) < 32 or (y2 - y1) < 32:
+            return dets, False, False
+
+        crop_bgr = bgr_image[y1:y2, x1:x2]
+        if self.detector_manager.needs_rgb_uint8:
+            rgb_c, nchw_c, lb_c = preprocess_image(crop_bgr, in_size, apply_clahe=apply_clahe)
+        else:
+            nchw_c, lb_c = preprocess_image_nchw(crop_bgr, in_size, apply_clahe=apply_clahe)
+            rgb_c = np.empty((0, 0, 3), dtype=np.uint8)
+        raw_c, meta_c = self.detector_manager.infer_raw(rgb_c, nchw_c)
+        actual_size_c = meta_c.get("input_size", in_size)
+        crop_dets_local = remap_detections(
+            decode_scrfd_outputs(raw_c, actual_size_c, conf_threshold=min(conf_thresh, 0.30), nms_threshold=nms_thresh),
+            lb_c,
+        )
+        offset_box = np.asarray([x1, y1, x1, y1], dtype=np.float32)
+        offset_kps = np.asarray([x1, y1], dtype=np.float32)
+        crop_dets_full = [
+            Detection(
+                bbox=(d.bbox + offset_box).astype(np.float32),
+                score=float(d.score),
+                landmarks=(d.landmarks + offset_kps).astype(np.float32),
+            )
+            for d in crop_dets_local
+        ]
+        # Accept detections overlapping the targeted track (>=0.32), or high-conf (>=max(conf_thresh, 0.50))
+        filtered_crop = _filter_track_continuity_dets(
+            crop_dets_full,
+            [target_box],
+            base_conf=max(conf_thresh, 0.50),
+            continuity_conf=0.32,
+            min_iou=0.25,
+        )
+        if not filtered_crop:
+            return dets, True, False
+
+        prev_scores_on_target = [float(d.score) for d in dets if compute_box_iou(d.bbox, target_box) >= 0.25]
+        prev_best = max(prev_scores_on_target, default=0.0)
+        new_best = max((float(d.score) for d in filtered_crop if compute_box_iou(d.bbox, target_box) >= 0.25), default=0.0)
+        merged = _merge_detections_nms(dets, filtered_crop, nms_thresh=nms_thresh)
+        helped = (len(merged) > len(dets)) or (new_best > prev_best + 0.05)
+        if helped:
+            return merged, True, True
+        return dets, True, False
+
     def detect_faces(
         self,
         bgr_image: np.ndarray,
@@ -823,6 +1379,9 @@ class RecognitionPipeline:
         gated_low_light_clahe: bool = False,
         low_light_luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH,
         enable_bounded_retry: bool = False,
+        enable_track_aware_retry: bool = False,
+        enable_padded_crop_refinement: bool = False,
+        active_track_boxes: Sequence[np.ndarray] = (),
         retry_controller: BoundedRetryController | None = None,
     ) -> tuple[list[Detection], dict[str, Any], float]:
         t0 = time.perf_counter()
@@ -841,10 +1400,23 @@ class RecognitionPipeline:
             rgb_u8 = np.empty((0, 0, 3), dtype=np.uint8)
         raw, meta = self.detector_manager.infer_raw(rgb_u8, nchw_f32)
         actual_size = meta.get("input_size", in_size)
-        dets = remap_detections(
-            decode_scrfd_outputs(raw, actual_size, conf_threshold=conf_thresh, nms_threshold=nms_thresh),
-            lb,
-        )
+        if enable_track_aware_retry and active_track_boxes:
+            raw_dets = remap_detections(
+                decode_scrfd_outputs(raw, actual_size, conf_threshold=min(conf_thresh, 0.28), nms_threshold=nms_thresh),
+                lb,
+            )
+            dets = _filter_track_continuity_dets(
+                raw_dets,
+                active_track_boxes,
+                base_conf=conf_thresh,
+                continuity_conf=0.28,
+                min_iou=0.30,
+            )
+        else:
+            dets = remap_detections(
+                decode_scrfd_outputs(raw, actual_size, conf_threshold=conf_thresh, nms_threshold=nms_thresh),
+                lb,
+            )
 
         retry_attempted = False
         retry_helped = False
@@ -865,6 +1437,8 @@ class RecognitionPipeline:
                 mean_luma=mean_luma,
                 thumb=thumb,
                 luma_thresh=low_light_luma_thresh,
+                active_track_boxes=active_track_boxes if enable_track_aware_retry else (),
+                track_aware=enable_track_aware_retry,
             )
             if reason is not None:
                 raw2 = self.detector_manager.infer_secondary_raw(nchw_f32)
@@ -872,15 +1446,57 @@ class RecognitionPipeline:
                     retry_attempted = True
                     retry_reason = reason
                     sec_conf = max(0.35, min(conf_thresh, 0.45))
-                    dets2 = remap_detections(
-                        decode_scrfd_outputs(raw2, actual_size, conf_threshold=sec_conf, nms_threshold=nms_thresh),
-                        lb,
-                    )
-                    prev_max = max((float(d.score) for d in dets), default=0.0)
-                    new_max = max((float(d.score) for d in dets2), default=0.0)
-                    if (len(dets) == 0 and len(dets2) > 0) or (len(dets2) > 0 and new_max > prev_max + 0.05):
-                        dets = dets2
-                        retry_helped = True
+                    if enable_track_aware_retry and active_track_boxes:
+                        raw_dets2 = remap_detections(
+                            decode_scrfd_outputs(
+                                raw2, actual_size, conf_threshold=min(sec_conf, 0.28), nms_threshold=nms_thresh
+                            ),
+                            lb,
+                        )
+                        dets2 = _filter_track_continuity_dets(
+                            raw_dets2,
+                            active_track_boxes,
+                            base_conf=sec_conf,
+                            continuity_conf=0.28,
+                            min_iou=0.30,
+                        )
+                        if dets2:
+                            merged = _merge_detections_nms(dets, dets2, nms_thresh=nms_thresh)
+                            score_improved = any(
+                                float(d2.score)
+                                > max((float(d1.score) for d1 in dets if compute_box_iou(d1.bbox, d2.bbox) >= 0.30), default=0.0)
+                                + 0.05
+                                for d2 in dets2
+                            )
+                            if len(merged) > len(dets) or score_improved:
+                                dets = merged
+                                retry_helped = True
+                    else:
+                        dets2 = remap_detections(
+                            decode_scrfd_outputs(raw2, actual_size, conf_threshold=sec_conf, nms_threshold=nms_thresh),
+                            lb,
+                        )
+                        prev_max = max((float(d.score) for d in dets), default=0.0)
+                        new_max = max((float(d.score) for d in dets2), default=0.0)
+                        if (len(dets) == 0 and len(dets2) > 0) or (len(dets2) > 0 and new_max > prev_max + 0.05):
+                            dets = dets2
+                            retry_helped = True
+
+        crop_attempted = False
+        crop_helped = False
+        if enable_padded_crop_refinement and active_track_boxes:
+            dets, crop_attempted, crop_helped = self._run_padded_crop_refinement(
+                bgr_image,
+                dets,
+                active_track_boxes,
+                in_size=in_size,
+                conf_thresh=conf_thresh,
+                nms_thresh=nms_thresh,
+                apply_clahe=apply_clahe,
+                retry_controller=retry_controller,
+            )
+
+        if retry_controller is not None:
             retry_controller.observe_final_detections(dets)
 
         meta = {
@@ -889,6 +1505,8 @@ class RecognitionPipeline:
             "retry_attempted": retry_attempted,
             "retry_helped": retry_helped,
             "retry_reason": retry_reason,
+            "crop_refinement_attempted": crop_attempted,
+            "crop_refinement_helped": crop_helped,
         }
         det_ms = (time.perf_counter() - t0) * 1000.0
         return dets, meta, det_ms
@@ -922,6 +1540,7 @@ class RecognitionPipeline:
         retry_controller: BoundedRetryController | None = None,
     ) -> FrameAnalysis:
         t_start = time.perf_counter()
+        active_track_boxes = tracker.get_recent_track_boxes(max_age=3) if tracker is not None else []
         dets, meta, det_ms = self.detect_faces(
             bgr_image,
             conf_thresh=settings.det_conf_thresh,
@@ -930,6 +1549,9 @@ class RecognitionPipeline:
             gated_low_light_clahe=settings.gated_low_light_clahe,
             low_light_luma_thresh=settings.low_light_luma_thresh,
             enable_bounded_retry=settings.enable_bounded_retry,
+            enable_track_aware_retry=settings.enable_track_aware_retry,
+            enable_padded_crop_refinement=settings.enable_padded_crop_refinement,
+            active_track_boxes=active_track_boxes,
             retry_controller=retry_controller,
         )
 
@@ -943,47 +1565,85 @@ class RecognitionPipeline:
         gallery_ver = int(getattr(self.gallery_store, "version", 0))
         effective_cadence = max(1, int(live_embed_cadence)) if tracker is not None else 1
 
+        refresh_plan: list[tuple[bool, str, bool]]
+        if tracker is not None and (
+            effective_cadence > 1
+            or settings.enable_staggered_refresh
+            or settings.live_max_embeds_per_frame > 0
+            or settings.live_embed_budget_per_sec > 0.0
+        ):
+            refresh_plan = tracker.plan_frame_refreshes(
+                dets,
+                track_assignments,
+                cadence=effective_cadence,
+                gallery_version=gallery_ver,
+                uncertain_thresh=settings.uncertain_det_thresh,
+                staggered=settings.enable_staggered_refresh,
+                max_embeds_per_frame=settings.live_max_embeds_per_frame,
+                budget_per_sec=settings.live_embed_budget_per_sec,
+                burst_capacity=settings.live_embed_burst,
+            )
+        else:
+            refresh_plan = [(True, "every_frame", False) for _ in dets]
+
         faces: list[FaceResult] = []
         arcface_calls = 0
         t_emb0 = time.perf_counter()
-        for det, (tid, instab, is_new, is_reacq, is_cross) in zip(dets, track_assignments):
+        for det, (tid, instab, is_new, is_reacq, is_cross), (need_refresh, refresh_reason, allow_cache) in zip(
+            dets, track_assignments, refresh_plan
+        ):
             uncertain = bool(det.score < settings.uncertain_det_thresh)
-            need_refresh = True
-            refresh_reason = "every_frame"
-            if tracker is not None and tid is not None and effective_cadence > 1:
-                need_refresh, refresh_reason = tracker.should_refresh_embedding(
-                    tid,
-                    cadence=effective_cadence,
-                    gallery_version=gallery_ver,
-                    uncertain=uncertain,
-                    is_new=is_new,
-                    is_reacquired=is_reacq,
-                    is_crossing=is_cross,
-                )
+            track_wait = int(tracker._tracks[tid].frames_waiting_for_embed) if (tracker is not None and tid is not None and tid in tracker._tracks) else 0
+            trigger_reason = refresh_reason
 
-            if not need_refresh and tracker is not None and tid is not None:
-                cached = tracker.get_cached_identity(tid)
-                if cached is not None:
-                    outcome, label, person_id, match_score = cached
+            if not need_refresh:
+                if allow_cache and tracker is not None and tid is not None:
+                    cached = tracker.get_cached_identity(tid)
+                    if cached is not None:
+                        outcome, label, person_id, match_score = cached
+                        faces.append(
+                            FaceResult(
+                                track_id=tid,
+                                bbox=[float(v) for v in det.bbox],
+                                landmarks=[[float(x), float(y)] for x, y in det.landmarks],
+                                det_score=float(det.score),
+                                outcome=outcome,
+                                label=label,
+                                person_id=person_id,
+                                match_score=match_score,
+                                uncertain=uncertain,
+                                landmark_instability=instab,
+                                embedding_fresh=False,
+                                refresh_reason=refresh_reason,
+                                embed_trigger_reason=trigger_reason,
+                                wait_frames=track_wait,
+                            )
+                        )
+                        continue
+                if not allow_cache:
+                    # Budget-deferred uncached/crossing/reacquired face: NEVER reuse stale identity
                     faces.append(
                         FaceResult(
                             track_id=tid,
                             bbox=[float(v) for v in det.bbox],
                             landmarks=[[float(x), float(y)] for x, y in det.landmarks],
                             det_score=float(det.score),
-                            outcome=outcome,
-                            label=label,
-                            person_id=person_id,
-                            match_score=match_score,
+                            outcome=OUTCOME_UNKNOWN,
+                            label=LABEL_UNKNOWN,
+                            person_id=None,
+                            match_score=None,
                             uncertain=uncertain,
                             landmark_instability=instab,
                             embedding_fresh=False,
-                            refresh_reason="cached",
+                            refresh_reason=refresh_reason,
+                            embed_trigger_reason=trigger_reason,
+                            wait_frames=track_wait,
                         )
                     )
                     continue
                 need_refresh = True
                 refresh_reason = "cache_empty"
+                trigger_reason = "cache_empty"
 
             # Fresh alignment from full-resolution source frame + ArcFace + FAISS
             crop, _ = align_face(bgr_image, det.landmarks, image_size=int(self.embedder.input_size[0]))
@@ -1007,6 +1667,32 @@ class RecognitionPipeline:
                 person_id = None
                 match_score = match.score
 
+            counts_as_fresh = True
+            if (
+                settings.enable_occlusion_track_memory
+                and tracker is not None
+                and tid is not None
+            ):
+                is_reliable, _qual_reason = assess_embedding_quality(det, crop, instab)
+                outcome, label, person_id, match_score, counts_as_fresh, occ_note = (
+                    tracker.resolve_occlusion_aware_identity(
+                        tid,
+                        fresh_embedding=emb,
+                        fresh_outcome=outcome,
+                        fresh_label=label,
+                        fresh_person_id=person_id,
+                        fresh_score=match_score,
+                        is_reliable=is_reliable,
+                        is_crossing=is_cross,
+                        is_reacquired=is_reacq,
+                        gallery_version=gallery_ver,
+                        gallery_store=self.gallery_store,
+                        match_thresh=effective_match_thresh,
+                    )
+                )
+                if occ_note is not None:
+                    refresh_reason = occ_note
+
             if tracker is not None and tid is not None:
                 tracker.update_fresh_identity(
                     tid,
@@ -1015,6 +1701,8 @@ class RecognitionPipeline:
                     person_id=person_id,
                     match_score=match_score,
                     gallery_version=gallery_ver,
+                    count_as_fresh=counts_as_fresh,
+                    stagger_cadence=effective_cadence if settings.enable_staggered_refresh else 0,
                 )
 
             faces.append(
@@ -1029,8 +1717,10 @@ class RecognitionPipeline:
                     match_score=match_score,
                     uncertain=uncertain,
                     landmark_instability=instab,
-                    embedding_fresh=True,
+                    embedding_fresh=counts_as_fresh,
                     refresh_reason=refresh_reason,
+                    embed_trigger_reason=trigger_reason,
+                    wait_frames=track_wait,
                 )
             )
         embed_total_ms = (time.perf_counter() - t_emb0) * 1000.0
@@ -1052,6 +1742,8 @@ class RecognitionPipeline:
             retry_attempted=bool(meta.get("retry_attempted", False)),
             retry_helped=bool(meta.get("retry_helped", False)),
             retry_reason=meta.get("retry_reason"),
+            crop_refinement_attempted=bool(meta.get("crop_refinement_attempted", False)),
+            crop_refinement_helped=bool(meta.get("crop_refinement_helped", False)),
         )
 
 
