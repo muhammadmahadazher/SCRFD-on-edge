@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 from pathlib import Path
+import queue
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -63,9 +64,15 @@ PRESETS: dict[str, dict[str, Any]] = {
         "enable_occlusion_track_memory": True,
         "enable_staggered_refresh": True,
         "live_max_embeds_per_frame": 1,
-        "live_embed_budget_per_sec": 9.0,
+        "live_embed_budget_per_sec": 8.0,
         "live_embed_burst": 2,
-        "description": "Calibrated ~20 FPS default (500M @ 0.45, gated low-light CLAHE, bounded 2.5G retry, occlusion track memory, staggered fair 9/s token-bucket budget with burst=2 and 1-embed/frame cap).",
+        "enable_r50_second_opinion": True,
+        "r50_match_thresh": 0.42,
+        "r50_min_unknown_obs": 3,
+        "r50_min_mbf_score": 0.22,
+        "r50_cooldown_s": 1.5,
+        "r50_result_max_age_s": 1.2,
+        "description": "Calibrated ~20 FPS default (500M @ 0.45, gated low-light CLAHE, bounded 2.5G retry, occlusion track memory, staggered fair 8/s token-bucket budget with burst=2, 1-embed/frame cap, and selective async R50 second opinion).",
     },
     PRESET_HIGH_SENSITIVITY: {
         "detector_model": MODEL_SCRFD_500M,
@@ -79,9 +86,15 @@ PRESETS: dict[str, dict[str, Any]] = {
         "enable_occlusion_track_memory": True,
         "enable_staggered_refresh": True,
         "live_max_embeds_per_frame": 1,
-        "live_embed_budget_per_sec": 9.0,
+        "live_embed_budget_per_sec": 8.0,
         "live_embed_burst": 2,
-        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE, fair 9/s live budget, and conservative match (>=0.52).",
+        "enable_r50_second_opinion": True,
+        "r50_match_thresh": 0.45,
+        "r50_min_unknown_obs": 3,
+        "r50_min_mbf_score": 0.22,
+        "r50_cooldown_s": 1.5,
+        "r50_result_max_age_s": 1.2,
+        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE, fair 8/s live budget, conservative match (>=0.52), and selective async R50 second opinion.",
     },
     PRESET_QUALITY: {
         "detector_model": MODEL_SCRFD_25G,
@@ -95,9 +108,15 @@ PRESETS: dict[str, dict[str, Any]] = {
         "enable_occlusion_track_memory": True,
         "enable_staggered_refresh": True,
         "live_max_embeds_per_frame": 1,
-        "live_embed_budget_per_sec": 9.0,
+        "live_embed_budget_per_sec": 8.0,
         "live_embed_burst": 2,
-        "description": "Higher-accuracy SCRFD 2.5G primary detector with padded 720p small-face refinement, occlusion track memory, and fair 9/s live budget (~14 FPS).",
+        "enable_r50_second_opinion": True,
+        "r50_match_thresh": 0.42,
+        "r50_min_unknown_obs": 3,
+        "r50_min_mbf_score": 0.22,
+        "r50_cooldown_s": 1.5,
+        "r50_result_max_age_s": 1.2,
+        "description": "Higher-accuracy SCRFD 2.5G primary detector with padded 720p small-face refinement, occlusion track memory, fair 8/s live budget, and selective async R50 second opinion (~14 FPS).",
     },
 }
 
@@ -133,8 +152,14 @@ class PipelineSettings:
     enable_occlusion_track_memory: bool = True
     enable_staggered_refresh: bool = True
     live_max_embeds_per_frame: int = 1
-    live_embed_budget_per_sec: float = 9.0
+    live_embed_budget_per_sec: float = 8.0
     live_embed_burst: int = 2
+    enable_r50_second_opinion: bool = True
+    r50_match_thresh: float = 0.42
+    r50_min_unknown_obs: int = 3
+    r50_min_mbf_score: float = 0.22
+    r50_cooldown_s: float = 1.5
+    r50_result_max_age_s: float = 1.2
     preset: str = PRESET_STANDARD
     event_cooldown_s: float = 15.0
     store_snapshots: bool = False
@@ -201,6 +226,9 @@ class FrameAnalysis:
     retry_reason: str | None = None
     crop_refinement_attempted: bool = False
     crop_refinement_helped: bool = False
+    r50_submitted: int = 0
+    r50_applied: int = 0
+    r50_discarded: int = 0
 
     @property
     def has_faces(self) -> bool:
@@ -238,6 +266,14 @@ class TrackTemporalState:
     occlusion_hold_frames: int = 0
     last_step_iou: float = 1.0
     recent_embeddings: list[np.ndarray] = field(default_factory=list)
+    # Selective async R50 second-opinion state (wiped and epoch-bumped on any invalidation)
+    track_epoch: int = 0
+    unknown_obs_count: int = 0
+    max_mbf_unknown_score: float = 0.0
+    best_unknown_crop: np.ndarray | None = None
+    best_unknown_crop_q: float = -1.0
+    r50_attempted_gallery_version: int = -1
+    r50_just_applied: bool = False
 
     def invalidate_cache(self) -> None:
         self.cached_outcome = None
@@ -255,6 +291,138 @@ class TrackTemporalState:
         self.reliable_match_streak = 0
         self.occlusion_hold_frames = 0
         self.recent_embeddings.clear()
+        self.track_epoch += 1
+        self.unknown_obs_count = 0
+        self.max_mbf_unknown_score = 0.0
+        self.best_unknown_crop = None
+        self.best_unknown_crop_q = -1.0
+        self.r50_attempted_gallery_version = -1
+        self.r50_just_applied = False
+
+
+@dataclass(frozen=True)
+class R50SecondOpinionJob:
+    track_id: int
+    track_epoch: int
+    reset_epoch: int
+    gallery_version: int
+    crop_bgr: np.ndarray
+    r50_match_thresh: float
+    submitted_ts: float
+
+
+@dataclass(frozen=True)
+class R50SecondOpinionResult:
+    track_id: int
+    track_epoch: int
+    reset_epoch: int
+    gallery_version: int
+    gallery_version_at_query: int
+    submitted_ts: float
+    completed_ts: float
+    outcome: str
+    label: str
+    person_id: int | None
+    score: float | None
+
+
+class R50SecondOpinionWorker:
+    """Single-worker non-blocking background executor for bounded selective R50 second opinions.
+
+    Strictly limits concurrency to at most ONE in-flight job globally so slow R50 inference
+    never blocks or starves the live 20 FPS SCRFD + MBF loop.
+    """
+
+    def __init__(self, secondary_embedder: FaceEmbedder, gallery_store: Any) -> None:
+        self._embedder = secondary_embedder
+        self._gallery_store = gallery_store
+        self._queue: queue.Queue[R50SecondOpinionJob | None] = queue.Queue(maxsize=1)
+        self._lock = threading.Lock()
+        self._inflight: int = 0
+        self._completed: deque[R50SecondOpinionResult] = deque()
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, name="r50-second-opinion", daemon=True)
+        self._thread.start()
+
+    def can_accept(self) -> bool:
+        with self._lock:
+            return (not self._closed) and self._inflight == 0 and self._queue.empty()
+
+    def submit(self, job: R50SecondOpinionJob) -> bool:
+        with self._lock:
+            if self._closed or self._inflight > 0:
+                return False
+            try:
+                self._queue.put_nowait(job)
+            except queue.Full:
+                return False
+            self._inflight = 1
+            return True
+
+    def drain_results(self) -> list[R50SecondOpinionResult]:
+        with self._lock:
+            if not self._completed:
+                return []
+            out = list(self._completed)
+            self._completed.clear()
+            return out
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while True:
+            job = self._queue.get()
+            if job is None:
+                return
+            try:
+                emb = self._embedder.embed(job.crop_bgr)
+                ver_now = int(getattr(self._gallery_store, "version", 0))
+                if ver_now == job.gallery_version and hasattr(self._gallery_store, "query_secondary"):
+                    match = self._gallery_store.query_secondary(emb, threshold=job.r50_match_thresh)
+                    res = R50SecondOpinionResult(
+                        track_id=job.track_id,
+                        track_epoch=job.track_epoch,
+                        reset_epoch=job.reset_epoch,
+                        gallery_version=job.gallery_version,
+                        gallery_version_at_query=ver_now,
+                        submitted_ts=job.submitted_ts,
+                        completed_ts=time.monotonic(),
+                        outcome=match.outcome,
+                        label=match.label,
+                        person_id=match.person_id,
+                        score=match.score,
+                    )
+                else:
+                    res = R50SecondOpinionResult(
+                        track_id=job.track_id,
+                        track_epoch=job.track_epoch,
+                        reset_epoch=job.reset_epoch,
+                        gallery_version=job.gallery_version,
+                        gallery_version_at_query=ver_now,
+                        submitted_ts=job.submitted_ts,
+                        completed_ts=time.monotonic(),
+                        outcome=OUTCOME_UNKNOWN,
+                        label=LABEL_UNKNOWN,
+                        person_id=None,
+                        score=None,
+                    )
+                with self._lock:
+                    self._completed.append(res)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._inflight = 0
 
 
 def _merge_detections_nms(
@@ -350,6 +518,8 @@ class PerTrackTemporalMemory:
         self._stagger_cursor = 0
         self._bucket_tokens: float = 0.0
         self._bucket_last_ts: float | None = None
+        self._reset_epoch: int = 0
+        self._r50_last_submit_ts: float = -1e9
 
     def reset(self) -> None:
         self._tracker = CausalFaceTracker(iou_threshold=self.iou_threshold, max_missed_frames=self.max_missed_frames)
@@ -358,6 +528,8 @@ class PerTrackTemporalMemory:
         self._stagger_cursor = 0
         self._bucket_tokens = 0.0
         self._bucket_last_ts = None
+        self._reset_epoch += 1
+        self._r50_last_submit_ts = -1e9
 
     def get_recent_track_boxes(self, max_age: int = 3) -> list[np.ndarray]:
         """Return boxes of active tracks seen within the last max_age frames (runtime-only)."""
@@ -726,6 +898,156 @@ class PerTrackTemporalMemory:
             st.recent_match_scores.append(float(match_score))
             if len(st.recent_match_scores) > 10:
                 st.recent_match_scores.pop(0)
+        if outcome == OUTCOME_MATCH:
+            st.unknown_obs_count = 0
+            st.max_mbf_unknown_score = 0.0
+            st.best_unknown_crop = None
+            st.best_unknown_crop_q = -1.0
+
+    def record_unknown_observation(
+        self,
+        track_id: int,
+        *,
+        det: Detection,
+        aligned_bgr: np.ndarray,
+        mbf_score: float | None,
+    ) -> None:
+        """Record a fresh MBF Unknown observation and retain the single sharpest aligned crop."""
+        st = self._tracks.get(track_id)
+        if st is None:
+            return
+        st.unknown_obs_count += 1
+        if mbf_score is not None:
+            st.max_mbf_unknown_score = max(st.max_mbf_unknown_score, float(mbf_score))
+        kps = np.asarray(det.landmarks, dtype=np.float32)
+        geom_ok = False
+        if kps.shape == (5, 2):
+            iod = float(np.linalg.norm(kps[1] - kps[0]))
+            eye_y = 0.5 * float(kps[0, 1] + kps[1, 1])
+            mouth_y = 0.5 * float(kps[3, 1] + kps[4, 1])
+            nose_y = float(kps[2, 1])
+            geom_ok = (
+                iod >= 8.0
+                and kps[0, 0] < kps[1, 0]
+                and (eye_y < nose_y < mouth_y)
+                and (0.45 * iod <= (mouth_y - eye_y) <= 2.2 * iod)
+            )
+        gray = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2GRAY)
+        sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if geom_ok and sharp >= 12.0:
+            qscore = float(det.score) + min(sharp, 200.0) / 1000.0
+            if st.best_unknown_crop is None or qscore > st.best_unknown_crop_q:
+                st.best_unknown_crop = aligned_bgr.copy()
+                st.best_unknown_crop_q = qscore
+
+    def try_build_r50_job(
+        self,
+        track_id: int,
+        *,
+        gallery_version: int,
+        min_obs: int,
+        min_mbf_score: float,
+        r50_match_thresh: float,
+        cooldown_s: float,
+        budget_per_sec: float,
+        now_ts: float | None = None,
+    ) -> R50SecondOpinionJob | None:
+        """Check runtime eligibility & shared compute budget; emit at most ONE R50 job per eligible track."""
+        st = self._tracks.get(track_id)
+        if st is None:
+            return None
+        if st.cached_outcome == OUTCOME_MATCH:
+            return None
+        if st.r50_attempted_gallery_version == int(gallery_version):
+            return None
+        if st.unknown_obs_count < max(1, int(min_obs)):
+            return None
+        if st.max_mbf_unknown_score < float(min_mbf_score):
+            return None
+        if st.best_unknown_crop is None:
+            return None
+        now = time.monotonic() if now_ts is None else float(now_ts)
+        if (now - self._r50_last_submit_ts) < max(0.0, float(cooldown_s)):
+            return None
+        # Share the live recognition token bucket: never submit R50 while bucket is in urgent deficit
+        if float(budget_per_sec) > 0.0 and self._bucket_last_ts is not None:
+            if self._bucket_tokens < 0.0:
+                return None
+            self._bucket_tokens -= 1.0
+        st.r50_attempted_gallery_version = int(gallery_version)
+        self._r50_last_submit_ts = now
+        return R50SecondOpinionJob(
+            track_id=track_id,
+            track_epoch=st.track_epoch,
+            reset_epoch=self._reset_epoch,
+            gallery_version=int(gallery_version),
+            crop_bgr=st.best_unknown_crop.copy(),
+            r50_match_thresh=float(r50_match_thresh),
+            submitted_ts=now,
+        )
+
+    def apply_r50_result(
+        self,
+        res: R50SecondOpinionResult,
+        *,
+        active_crossings: set[int],
+        active_reacquisitions: set[int],
+        current_gallery_version: int,
+        max_age_s: float,
+        now_ts: float | None = None,
+    ) -> str:
+        """Validate all safety invariants on a delayed R50 result; apply or discard cleanly.
+
+        Returns one of: 'applied', 'r50_unknown', 'already_matched',
+        'discard:tracker_reset', 'discard:gallery_changed', 'discard:expired',
+        'discard:track_lost', 'discard:track_invalidated'.
+        """
+        if res.reset_epoch != self._reset_epoch:
+            return "discard:tracker_reset"
+        if res.gallery_version != int(current_gallery_version) or res.gallery_version_at_query != res.gallery_version:
+            return "discard:gallery_changed"
+        now = time.monotonic() if now_ts is None else float(now_ts)
+        if (now - res.submitted_ts) > max(0.0, float(max_age_s)):
+            return "discard:expired"
+        st = self._tracks.get(res.track_id)
+        if st is None:
+            return "discard:track_lost"
+        if (
+            st.track_epoch != res.track_epoch
+            or res.track_id in active_crossings
+            or res.track_id in active_reacquisitions
+        ):
+            return "discard:track_invalidated"
+        if res.outcome != OUTCOME_MATCH or res.person_id is None:
+            return "r50_unknown"
+        if st.cached_outcome == OUTCOME_MATCH:
+            return "already_matched"
+        st.cached_outcome = OUTCOME_MATCH
+        st.cached_label = res.label
+        st.cached_person_id = res.person_id
+        st.cached_match_score = res.score
+        st.cached_gallery_version = int(current_gallery_version)
+        st.confirmed_person_id = res.person_id
+        st.confirmed_label = res.label
+        st.confirmed_score = res.score
+        st.confirmed_gallery_version = int(current_gallery_version)
+        st.reliable_match_streak = max(st.reliable_match_streak, 2)
+        st.occlusion_hold_frames = 0
+        st.frames_since_embed = 1
+        st.frames_waiting_for_embed = 0
+        st.unknown_obs_count = 0
+        st.max_mbf_unknown_score = 0.0
+        st.best_unknown_crop = None
+        st.best_unknown_crop_q = -1.0
+        st.r50_just_applied = True
+        st.recent_labels.append(res.label)
+        if len(st.recent_labels) > 10:
+            st.recent_labels.pop(0)
+        if res.score is not None:
+            st.recent_match_scores.append(float(res.score))
+            if len(st.recent_match_scores) > 10:
+                st.recent_match_scores.pop(0)
+        return "applied"
 
     def resolve_occlusion_aware_identity(
         self,
@@ -1272,11 +1594,30 @@ class RecognitionPipeline:
         detector_manager: FallbackDetectorManager,
         embedder: FaceEmbedder,
         gallery_store: Any,
+        secondary_embedder: FaceEmbedder | None = None,
     ) -> None:
         self.detector_manager = detector_manager
         self.embedder = embedder
         self.gallery_store = gallery_store
+        self.secondary_embedder = secondary_embedder
         self._embed_lock = threading.Lock()
+        self._secondary_embed_lock = threading.Lock()
+        self._r50_worker: R50SecondOpinionWorker | None = (
+            R50SecondOpinionWorker(secondary_embedder, gallery_store)
+            if secondary_embedder is not None
+            else None
+        )
+
+    def close(self) -> None:
+        if self._r50_worker is not None:
+            self._r50_worker.close()
+
+    def compute_secondary_embedding(self, aligned_bgr: np.ndarray) -> np.ndarray | None:
+        """Compute an embedding in the optional secondary model space (e.g. w600k_r50) for enrollment."""
+        if self.secondary_embedder is None:
+            return None
+        with self._secondary_embed_lock:
+            return self.secondary_embedder.embed(aligned_bgr)
 
     def _run_padded_crop_refinement(
         self,
@@ -1565,6 +1906,28 @@ class RecognitionPipeline:
         gallery_ver = int(getattr(self.gallery_store, "version", 0))
         effective_cadence = max(1, int(live_embed_cadence)) if tracker is not None else 1
 
+        # Drain and validate any completed async R50 second-opinion results BEFORE refresh planning
+        r50_applied = 0
+        r50_discarded = 0
+        r50_submitted = 0
+        if tracker is not None and self._r50_worker is not None:
+            active_crossings = {tid for tid, _inst, _n, _r, is_c in track_assignments if tid is not None and is_c}
+            active_reacqs = {tid for tid, _inst, _n, is_r, _c in track_assignments if tid is not None and is_r}
+            now_r50 = time.monotonic()
+            for r50_res in self._r50_worker.drain_results():
+                status = tracker.apply_r50_result(
+                    r50_res,
+                    active_crossings=active_crossings,
+                    active_reacquisitions=active_reacqs,
+                    current_gallery_version=gallery_ver,
+                    max_age_s=settings.r50_result_max_age_s,
+                    now_ts=now_r50,
+                )
+                if status == "applied":
+                    r50_applied += 1
+                elif status.startswith("discard:"):
+                    r50_discarded += 1
+
         refresh_plan: list[tuple[bool, str, bool]]
         if tracker is not None and (
             effective_cadence > 1
@@ -1601,6 +1964,10 @@ class RecognitionPipeline:
                     cached = tracker.get_cached_identity(tid)
                     if cached is not None:
                         outcome, label, person_id, match_score = cached
+                        st_cached = tracker._tracks.get(tid)
+                        if st_cached is not None and st_cached.r50_just_applied:
+                            refresh_reason = "r50_second_opinion"
+                            st_cached.r50_just_applied = False
                         faces.append(
                             FaceResult(
                                 track_id=tid,
@@ -1704,6 +2071,32 @@ class RecognitionPipeline:
                     count_as_fresh=counts_as_fresh,
                     stagger_cadence=effective_cadence if settings.enable_staggered_refresh else 0,
                 )
+                if (
+                    outcome == OUTCOME_UNKNOWN
+                    and (not is_cross)
+                    and (not is_reacq)
+                    and settings.enable_r50_second_opinion
+                    and self._r50_worker is not None
+                    and getattr(self.gallery_store, "secondary_size", 0) > 0
+                ):
+                    tracker.record_unknown_observation(
+                        tid,
+                        det=det,
+                        aligned_bgr=crop,
+                        mbf_score=match_score,
+                    )
+                    if self._r50_worker.can_accept():
+                        r50_job = tracker.try_build_r50_job(
+                            tid,
+                            gallery_version=gallery_ver,
+                            min_obs=settings.r50_min_unknown_obs,
+                            min_mbf_score=settings.r50_min_mbf_score,
+                            r50_match_thresh=settings.r50_match_thresh,
+                            cooldown_s=settings.r50_cooldown_s,
+                            budget_per_sec=settings.live_embed_budget_per_sec,
+                        )
+                        if r50_job is not None and self._r50_worker.submit(r50_job):
+                            r50_submitted += 1
 
             faces.append(
                 FaceResult(
@@ -1744,6 +2137,9 @@ class RecognitionPipeline:
             retry_reason=meta.get("retry_reason"),
             crop_refinement_attempted=bool(meta.get("crop_refinement_attempted", False)),
             crop_refinement_helped=bool(meta.get("crop_refinement_helped", False)),
+            r50_submitted=r50_submitted,
+            r50_applied=r50_applied,
+            r50_discarded=r50_discarded,
         )
 
 

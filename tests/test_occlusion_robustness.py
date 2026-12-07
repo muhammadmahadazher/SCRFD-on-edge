@@ -705,3 +705,295 @@ def test_shared_time_based_token_bucket_rate_burst_fairness_and_safety() -> None
             assert reason == "budget_deferred_uncached"
 
 
+def _make_textured_frame(seed: int = 7) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return rng.integers(30, 225, size=(720, 1280, 3), dtype=np.uint8)
+
+
+def test_secondary_r50_gallery_persistence_and_cascade(tmp_path: Path) -> None:
+    """Separate R50 gallery rebuilds cleanly from SQLite and cascades on sample/person deletion."""
+    from scrfd_edge.webapp.db import Database
+    from scrfd_edge.webapp.gallery_store import ManagedGalleryStore
+
+    db = Database(tmp_path / "app.db")
+    store = ManagedGalleryStore(db, tmp_path / "gallery")
+    assert store.size == 0
+    assert store.secondary_size == 0
+
+    p_alice = db.create_person("Alice")
+    e_mbf = np.zeros(512, dtype=np.float32)
+    e_mbf[0] = 1.0
+    e_r50 = np.zeros(512, dtype=np.float32)
+    e_r50[1] = 1.0  # intentionally orthogonal to MBF vector to prove separate spaces!
+
+    s1 = db.add_enrollment_sample(int(p_alice["id"]), e_mbf, 0.92)
+    db.set_secondary_embedding(int(s1["id"]), e_r50)
+    store.rebuild_from_db()
+
+    assert store.size == 1
+    assert store.secondary_size == 1
+    # Primary query matches e_mbf, NOT e_r50
+    assert store.query(e_mbf, threshold=0.45).outcome == OUTCOME_MATCH
+    assert store.query(e_r50, threshold=0.45).outcome == OUTCOME_UNKNOWN
+    # Secondary query matches e_r50, NOT e_mbf
+    m_sec = store.query_secondary(e_r50, threshold=0.42)
+    assert m_sec.outcome == OUTCOME_MATCH
+    assert m_sec.label == "Alice"
+    assert m_sec.person_id == int(p_alice["id"])
+    assert store.query_secondary(e_mbf, threshold=0.42).outcome == OUTCOME_UNKNOWN
+
+    # Deleting person cascades to secondary_embeddings and bumps gallery version
+    v_before = store.version
+    db.delete_person(int(p_alice["id"]))
+    store.rebuild_from_db()
+    assert store.version > v_before
+    assert store.size == 0
+    assert store.secondary_size == 0
+    db.close()
+
+
+def test_r50_second_opinion_one_attempt_cap_recovery_and_unknown_preservation(tmp_path: Path) -> None:
+    """Selective R50 triggers once after K fresh MBF Unknowns, recovers match, and leaves unresolved tracks Unknown."""
+    import time
+    from scrfd_edge.webapp.db import Database
+    from scrfd_edge.webapp.gallery_store import ManagedGalleryStore
+    from scrfd_edge.webapp.pipeline import PipelineSettings, RecognitionPipeline
+
+    db = Database(tmp_path / "app.db")
+    store = ManagedGalleryStore(db, tmp_path / "gallery")
+    p_alice = db.create_person("Alice")
+    e_mbf_alice = np.zeros(512, dtype=np.float32)
+    e_mbf_alice[0] = 1.0
+    e_r50_alice = np.zeros(512, dtype=np.float32)
+    e_r50_alice[1] = 1.0
+    s1 = db.add_enrollment_sample(int(p_alice["id"]), e_mbf_alice, 0.95)
+    db.set_secondary_embedding(int(s1["id"]), e_r50_alice)
+    store.rebuild_from_db()
+
+    class _StubDetMgr:
+        input_size = (640, 384)
+        needs_rgb_uint8 = False
+        def has_secondary_detector(self) -> bool:
+            return False
+
+    class _WeakMbfEmbedder:
+        input_size = (112, 112)
+        def __init__(self, sim: float) -> None:
+            self.sim = sim
+        def embed(self, crop: np.ndarray) -> np.ndarray:
+            v = np.zeros(512, dtype=np.float32)
+            v[0] = self.sim
+            v[2] = float(np.sqrt(max(0.0, 1.0 - self.sim * self.sim)))
+            return v
+
+    class _MockR50Embedder:
+        input_size = (112, 112)
+        def __init__(self, sim: float) -> None:
+            self.sim = sim
+            self.calls = 0
+        def embed(self, crop: np.ndarray) -> np.ndarray:
+            self.calls += 1
+            v = np.zeros(512, dtype=np.float32)
+            v[1] = self.sim
+            v[3] = float(np.sqrt(max(0.0, 1.0 - self.sim * self.sim)))
+            return v
+
+    det = _make_det(200, 180, 340, 360, score=0.88)
+    frame = _make_textured_frame(11)
+    settings = PipelineSettings(
+        live_embed_cadence=1,
+        live_max_embeds_per_frame=1,
+        live_embed_budget_per_sec=0.0,
+        enable_occlusion_track_memory=True,
+        enable_r50_second_opinion=True,
+        r50_match_thresh=0.42,
+        r50_min_unknown_obs=3,
+        r50_min_mbf_score=0.15,
+        r50_cooldown_s=0.0,
+        r50_result_max_age_s=2.0,
+    )
+
+    # Case A: MBF sim=0.35 (<0.45 Unknown, >=0.15 eligible), R50 sim=0.60 (>=0.42 match) -> recovers after 3 obs
+    r50_good = _MockR50Embedder(sim=0.60)
+    pipe = RecognitionPipeline(
+        detector_manager=_StubDetMgr(),  # type: ignore[arg-type]
+        embedder=_WeakMbfEmbedder(sim=0.35),
+        gallery_store=store,
+        secondary_embedder=r50_good,
+    )
+    pipe.detect_faces = lambda *a, **kw: ([det], {"actual_backend": "cpu", "actual_precision": "FP32", "fallback_active": False, "fallback_reason": None}, 5.0)  # type: ignore[method-assign]
+    tracker = PerTrackTemporalMemory()
+    try:
+        r1 = pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=3)
+        assert r1.r50_submitted == 0 and r1.faces[0].label == LABEL_UNKNOWN
+        r2 = pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=1)
+        assert r2.r50_submitted == 0 and r2.faces[0].label == LABEL_UNKNOWN
+        r3 = pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=1)
+        assert r3.r50_submitted == 1
+
+        # Wait briefly for async R50 worker to finish
+        deadline = time.monotonic() + 2.0
+        while r50_good.calls == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.03)
+
+        r4 = pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=3)
+        assert r4.r50_applied == 1
+        assert r4.faces[0].outcome == OUTCOME_MATCH
+        assert r4.faces[0].label == "Alice"
+        assert r4.faces[0].refresh_reason == "r50_second_opinion"
+        assert r50_good.calls == 1
+    finally:
+        pipe.close()
+
+    # Case B: Unresolved track (R50 sim=0.10 < 0.42) -> stays Unknown and NEVER retries a 2nd attempt!
+    r50_miss = _MockR50Embedder(sim=0.10)
+    pipe_u = RecognitionPipeline(
+        detector_manager=_StubDetMgr(),  # type: ignore[arg-type]
+        embedder=_WeakMbfEmbedder(sim=0.30),
+        gallery_store=store,
+        secondary_embedder=r50_miss,
+    )
+    pipe_u.detect_faces = lambda *a, **kw: ([det], {"actual_backend": "cpu", "actual_precision": "FP32", "fallback_active": False, "fallback_reason": None}, 5.0)  # type: ignore[method-assign]
+    tracker_u = PerTrackTemporalMemory()
+    try:
+        for _ in range(8):
+            res = pipe_u.analyze_frame(frame, settings, tracker=tracker_u, live_embed_cadence=1)
+            assert res.faces[0].outcome == OUTCOME_UNKNOWN
+            time.sleep(0.02)
+        assert r50_miss.calls == 1  # strictly ONE attempt per track!
+    finally:
+        pipe_u.close()
+
+    # Case C: MBF sim=0.05 (< r50_min_mbf_score=0.15) -> R50 never fires
+    r50_gated = _MockR50Embedder(sim=0.80)
+    pipe_g = RecognitionPipeline(
+        detector_manager=_StubDetMgr(),  # type: ignore[arg-type]
+        embedder=_WeakMbfEmbedder(sim=0.05),
+        gallery_store=store,
+        secondary_embedder=r50_gated,
+    )
+    pipe_g.detect_faces = lambda *a, **kw: ([det], {"actual_backend": "cpu", "actual_precision": "FP32", "fallback_active": False, "fallback_reason": None}, 5.0)  # type: ignore[method-assign]
+    tracker_g = PerTrackTemporalMemory()
+    try:
+        for _ in range(5):
+            pipe_g.analyze_frame(frame, settings, tracker=tracker_g, live_embed_cadence=1)
+        assert r50_gated.calls == 0
+    finally:
+        pipe_g.close()
+    db.close()
+
+
+def test_r50_delayed_result_discard_invariants(tmp_path: Path) -> None:
+    """Delayed async R50 results MUST be discarded on crossing, track loss, reacquisition, gallery change, expiry, and reset."""
+    import threading
+    import time
+    from scrfd_edge.webapp.db import Database
+    from scrfd_edge.webapp.gallery_store import ManagedGalleryStore
+    from scrfd_edge.webapp.pipeline import PipelineSettings, RecognitionPipeline
+
+    db = Database(tmp_path / "app.db")
+    store = ManagedGalleryStore(db, tmp_path / "gallery")
+    p_alice = db.create_person("Alice")
+    e_mbf = np.zeros(512, dtype=np.float32)
+    e_mbf[0] = 1.0
+    e_r50 = np.zeros(512, dtype=np.float32)
+    e_r50[1] = 1.0
+    s1 = db.add_enrollment_sample(int(p_alice["id"]), e_mbf, 0.95)
+    db.set_secondary_embedding(int(s1["id"]), e_r50)
+    store.rebuild_from_db()
+
+    class _StubDetMgr:
+        input_size = (640, 384)
+        needs_rgb_uint8 = False
+        def has_secondary_detector(self) -> bool:
+            return False
+
+    class _WeakMbf:
+        input_size = (112, 112)
+        def embed(self, crop: np.ndarray) -> np.ndarray:
+            v = np.zeros(512, dtype=np.float32)
+            v[0] = 0.30
+            v[2] = float(np.sqrt(1.0 - 0.09))
+            return v
+
+    class _GatedR50:
+        input_size = (112, 112)
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+        def embed(self, crop: np.ndarray) -> np.ndarray:
+            self.started.set()
+            self.release.wait(timeout=3.0)
+            return e_r50.copy()
+
+    frame = _make_textured_frame(23)
+    det_a = _make_det(200, 180, 340, 360, score=0.90)
+    det_cross = _make_det(230, 185, 370, 365, score=0.88)
+
+    for scenario in ("crossing", "track_loss", "reacquisition", "gallery_change", "expiry", "tracker_reset"):
+        r50 = _GatedR50()
+        pipe = RecognitionPipeline(
+            detector_manager=_StubDetMgr(),  # type: ignore[arg-type]
+            embedder=_WeakMbf(),
+            gallery_store=store,
+            secondary_embedder=r50,
+        )
+        cur_dets = [det_a]
+        pipe.detect_faces = lambda *a, **kw: (cur_dets, {"actual_backend": "cpu", "actual_precision": "FP32", "fallback_active": False, "fallback_reason": None}, 5.0)  # type: ignore[method-assign]
+        settings = PipelineSettings(
+            live_embed_cadence=1,
+            live_max_embeds_per_frame=1,
+            live_embed_budget_per_sec=0.0,
+            enable_occlusion_track_memory=True,
+            enable_r50_second_opinion=True,
+            r50_match_thresh=0.42,
+            r50_min_unknown_obs=2,
+            r50_min_mbf_score=0.15,
+            r50_cooldown_s=0.0,
+            r50_result_max_age_s=0.05 if scenario == "expiry" else 2.0,
+        )
+        tracker = PerTrackTemporalMemory(max_missed_frames=2)
+        try:
+            pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=1)
+            r_sub = pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=1)
+            assert r_sub.r50_submitted == 1, f"scenario={scenario}"
+            assert r50.started.wait(timeout=2.0), f"scenario={scenario}"
+
+            # Trigger the invalidation condition WHILE R50 is still in flight!
+            if scenario == "crossing":
+                cur_dets = [det_a, det_cross]
+                pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=3)
+                cur_dets = [det_a]
+            elif scenario == "track_loss":
+                cur_dets = []
+                for _ in range(4):  # > max_missed_frames=2 -> track expires
+                    pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=3)
+                cur_dets = [det_a]
+            elif scenario == "reacquisition":
+                cur_dets = []
+                pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=3)
+                cur_dets = [det_a]  # next frame after gap -> is_reacquired=True!
+            elif scenario == "gallery_change":
+                store.rebuild_from_db()  # bumps gallery_store.version
+            elif scenario == "expiry":
+                time.sleep(0.08)  # > r50_result_max_age_s=0.05
+            elif scenario == "tracker_reset":
+                tracker.reset()
+
+            # Release delayed R50 worker and wait for completion to enqueue
+            r50.release.set()
+            time.sleep(0.05)
+
+            res_after = pipe.analyze_frame(frame, settings, tracker=tracker, live_embed_cadence=3)
+            assert res_after.r50_applied == 0, f"scenario={scenario} wrongly applied delayed R50!"
+            assert res_after.r50_discarded >= 1, f"scenario={scenario} did not discard delayed R50!"
+            assert all(f.outcome == OUTCOME_UNKNOWN for f in res_after.faces), f"scenario={scenario} leaked identity!"
+        finally:
+            r50.release.set()
+            pipe.close()
+
+    db.close()
+
+
+

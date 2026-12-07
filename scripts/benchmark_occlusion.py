@@ -239,6 +239,18 @@ def extract_clean_reference_boxes(
             # Sort left-to-right to assign stable Classroom_1..4 labels
             for k, d in enumerate(sorted(dets, key=lambda x: float(x.bbox[0]))):
                 gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": f"Classroom_{k+1}", "enrolled": False})
+        elif role_rule.startswith("triple_vidyo1:"):
+            # triple_vidyo1:LeftEn:CenterEn:RightUn (3-person meeting room, split at x=520 and x=860)
+            # Note: Left person in vidyo1 is the same person as Vidyo4 (enrolled from separate vidyo4 video!).
+            _, left_id, mid_id, right_id = role_rule.split(":")
+            for d in dets:
+                cx = 0.5 * float(d.bbox[0] + d.bbox[2])
+                if cx < 520.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": left_id, "enrolled": True})
+                elif cx < 860.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": mid_id, "enrolled": True})
+                else:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": right_id, "enrolled": False})
         per_frame.append(gt_list)
     return per_frame
 
@@ -397,7 +409,65 @@ def build_split_spec(split: str, videos_dir: Path) -> dict[str, Any]:
                 },
             ],
         }
-    raise ValueError(f"Unknown split {split!r}; choose 'tuning', 'holdout', or 'extra_holdout'.")
+    if split == "fresh_derf":
+        # Fresh unseen held-out validation split from public-domain Xiph Derf 720p videos
+        # (vidyo1, vidyo3, vidyo4): 4 distinct brand-new people (3 enrolled, 1 unenrolled),
+        # zero overlap with tuning/holdout. Vidyo4 is enrolled from vidyo4 (beanie) and also
+        # appears cross-session without headwear as the left person in vidyo1.
+        return {
+            "split": "fresh_derf",
+            "distinct_people_enrolled": 3,
+            "distinct_people_unenrolled": 1,
+            "distinct_people_total": 4,
+            "enroll": [
+                {
+                    "identity": "Vidyo4",
+                    "video": videos_dir / "vidyo4_720p_60fps.webm",
+                    "indices": [0, 40, 80],
+                    "crop_half": None,
+                },
+                {
+                    "identity": "Vidyo3",
+                    "video": videos_dir / "vidyo3_720p_60fps.webm",
+                    "indices": [0, 10, 20],
+                    "crop_half": None,
+                },
+                {
+                    "identity": "Vidyo1_Center",
+                    "video": videos_dir / "vidyo1_720p_60fps.webm",
+                    "indices": [0, 40, 80],
+                    "crop_half": None,
+                    "crop_x_slice": (520, 860),
+                },
+            ],
+            "eval_clips": [
+                {
+                    "clip_id": "fresh_vidyo4_solo",
+                    "source_video": videos_dir / "vidyo4_720p_60fps.webm",
+                    "start_f": 260,
+                    "end_f": 590,
+                    "step": 3,  # 110 frames
+                    "role_rule": "single_enrolled:Vidyo4",
+                },
+                {
+                    "clip_id": "fresh_vidyo3_whiteboard",
+                    "source_video": videos_dir / "vidyo3_720p_60fps.webm",
+                    "start_f": 260,
+                    "end_f": 590,
+                    "step": 3,  # 110 frames
+                    "role_rule": "single_enrolled:Vidyo3",
+                },
+                {
+                    "clip_id": "fresh_vidyo1_meeting_3p",
+                    "source_video": videos_dir / "vidyo1_720p_60fps.webm",
+                    "start_f": 260,
+                    "end_f": 590,
+                    "step": 3,  # 110 frames (Vidyo4 cross-session left + Vidyo1_Center mid + Vidyo1_Right unenrolled)
+                    "role_rule": "triple_vidyo1:Vidyo4:Vidyo1_Center:Vidyo1_Right",
+                },
+            ],
+        }
+    raise ValueError(f"Unknown split {split!r}; choose 'tuning', 'holdout', 'extra_holdout', or 'fresh_derf'.")
 
 
 def generate_occluded_clip_copy(
@@ -649,12 +719,18 @@ def _enroll_split(
         person = db.create_person(e["identity"])
         frames = _read_frames_by_indices(e["video"], e["indices"])
         for fr in frames:
-            if e["crop_half"] == "left":
+            if e.get("crop_x_slice") is not None:
+                x0, x1 = e["crop_x_slice"]
+                fr = fr[:, x0:x1].copy()
+            elif e["crop_half"] == "left":
                 fr = fr[:, : fr.shape[1] // 2].copy()
             elif e["crop_half"] == "right":
                 fr = fr[:, fr.shape[1] // 2 :].copy()
-            det, _crop, vec = pipe.extract_single_enrollment_face(fr, conf_thresh=0.45)
-            db.add_enrollment_sample(person["id"], vec, float(det.score), None)
+            det, crop, vec = pipe.extract_single_enrollment_face(fr, conf_thresh=0.45)
+            sample = db.add_enrollment_sample(person["id"], vec, float(det.score), None)
+            r50_vec = pipe.compute_secondary_embedding(crop)
+            if r50_vec is not None:
+                db.set_secondary_embedding(int(sample["id"]), r50_vec)
     gal.rebuild_from_db()
 
 
@@ -963,16 +1039,27 @@ def run_live_https_replay(
     non_embed_reasons: dict[str, int] = {}
     all_wait_frames: list[int] = []
     tier0_wait_frames: list[int] = []
+    r50_submitted_total = 0
+    r50_applied_total = 0
+    r50_discarded_total = 0
     temps: list[float] = []
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         cert_path, key_path = generate_self_signed_cert(td_path / "certs" / "server.crt", td_path / "certs" / "server.key")
         live_emb = ArcFaceOnnxEmbedder(models_dir / embed_model, intra_op_num_threads=4, allow_spinning=False)
+        live_sec_emb = None
+        if (
+            embed_model == "w600k_mbf.onnx"
+            and bool(settings_patch.get("enable_r50_second_opinion", False))
+            and (models_dir / "w600k_r50.onnx").is_file()
+        ):
+            live_sec_emb = ArcFaceOnnxEmbedder(models_dir / "w600k_r50.onnx", intra_op_num_threads=1, allow_spinning=False)
         app = create_app(
             data_dir=td_path / "data",
             models_dir=models_dir,
             embedder=live_emb,
+            secondary_embedder=live_sec_emb,
             cookie_secure=True,
             allow_loopback_cameras=True,
             resolve_camera_dns=False,
@@ -990,9 +1077,13 @@ def run_live_https_replay(
         orig_analyze = app.state.pipeline.analyze_frame
 
         def _observed_analyze(bgr_image: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+            nonlocal r50_submitted_total, r50_applied_total, r50_discarded_total
             res = orig_analyze(bgr_image, *args, **kwargs)
             small = cv2.resize(bgr_image, (16, 9), interpolation=cv2.INTER_AREA).astype(np.int16)
             with clip_obs_lock:
+                r50_submitted_total += int(getattr(res, "r50_submitted", 0))
+                r50_applied_total += int(getattr(res, "r50_applied", 0))
+                r50_discarded_total += int(getattr(res, "r50_discarded", 0))
                 thumbs = clip_thumbs
                 if thumbs:
                     lo = max(0, last_matched_k[0] - 2)
@@ -1325,6 +1416,9 @@ def run_live_https_replay(
             "retry_attempts": tot_retries,
             "retry_helped": tot_retry_helped,
             "retry_rate_pct": round(100.0 * tot_retries / max(1, tot_processed), 2),
+            "r50_submitted_total": r50_submitted_total,
+            "r50_applied_total": r50_applied_total,
+            "r50_discarded_total": r50_discarded_total,
             "soc_temp_median_c": round(float(np.median(temps)), 1) if temps else None,
             "soc_temp_max_c": round(float(np.max(temps)), 1) if temps else None,
             "by_scene_load": streaming_by_scene,
@@ -1346,7 +1440,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Controlled occlusion benchmark & live 720p 20 FPS HTTPS replay evaluator.")
     p.add_argument("--videos-dir", required=True, type=Path)
     p.add_argument("--models-dir", required=True, type=Path)
-    p.add_argument("--split", choices=("tuning", "holdout", "extra_holdout"), default="tuning")
+    p.add_argument("--split", choices=("tuning", "holdout", "extra_holdout", "fresh_derf"), default="tuning")
     p.add_argument("--clip-subset", choices=("all", "doorway", "classroom"), default="all")
     p.add_argument("--mode", choices=("offline", "live_https"), default="offline")
     p.add_argument(
@@ -1363,6 +1457,8 @@ def main() -> int:
             "tb_8rps",
             "tb_9rps",
             "tb_10rps",
+            "tb_8rps_no_r50",
+            "tb_8rps_r50",
         ),
         default="standard",
     )
@@ -1465,8 +1561,8 @@ def main() -> int:
             "enable_padded_crop_refinement": True,
             "enable_occlusion_track_memory": True,
         }
-    elif args.profile in ("tb_8rps", "tb_9rps", "tb_10rps"):
-        rate = float(args.profile.split("_")[1].replace("rps", ""))
+    elif args.profile in ("tb_8rps", "tb_9rps", "tb_10rps", "tb_8rps_no_r50"):
+        rate = 8.0 if args.profile == "tb_8rps_no_r50" else float(args.profile.split("_")[1].replace("rps", ""))
         patch = {
             "preset": PRESET_STANDARD,
             "detector_model": MODEL_SCRFD_500M,
@@ -1483,6 +1579,31 @@ def main() -> int:
             "live_max_embeds_per_frame": 1,
             "live_embed_budget_per_sec": rate,
             "live_embed_burst": 2,
+            "enable_r50_second_opinion": False,
+        }
+    elif args.profile == "tb_8rps_r50":
+        patch = {
+            "preset": PRESET_STANDARD,
+            "detector_model": MODEL_SCRFD_500M,
+            "detector_input_size": "640x384",
+            "live_embed_cadence": 3,
+            "det_conf_thresh": 0.45,
+            "match_thresh": 0.45,
+            "gated_low_light_clahe": True,
+            "enable_bounded_retry": True,
+            "enable_track_aware_retry": False,
+            "enable_padded_crop_refinement": False,
+            "enable_occlusion_track_memory": True,
+            "enable_staggered_refresh": True,
+            "live_max_embeds_per_frame": 1,
+            "live_embed_budget_per_sec": 8.0,
+            "live_embed_burst": 2,
+            "enable_r50_second_opinion": True,
+            "r50_match_thresh": 0.42,
+            "r50_min_unknown_obs": 3,
+            "r50_min_mbf_score": 0.22,
+            "r50_cooldown_s": 1.5,
+            "r50_result_max_age_s": 1.2,
         }
     elif args.profile == "a5_standard":
         patch = {
@@ -1499,9 +1620,10 @@ def main() -> int:
             "enable_occlusion_track_memory": True,
             "enable_staggered_refresh": False,
             "live_max_embeds_per_frame": 0,
+            "enable_r50_second_opinion": False,
         }
     else:
-        # standard default -> promoted tb_9rps winner (9/s shared token bucket, burst=2, cap=1/frame)
+        # standard default -> frozen 8/s shared token bucket + bounded selective R50 second opinion
         patch = {
             "preset": PRESET_STANDARD,
             "detector_model": MODEL_SCRFD_500M,
@@ -1516,8 +1638,14 @@ def main() -> int:
             "enable_occlusion_track_memory": True,
             "enable_staggered_refresh": True,
             "live_max_embeds_per_frame": 1,
-            "live_embed_budget_per_sec": 9.0,
+            "live_embed_budget_per_sec": 8.0,
             "live_embed_burst": 2,
+            "enable_r50_second_opinion": True,
+            "r50_match_thresh": 0.42,
+            "r50_min_unknown_obs": 3,
+            "r50_min_mbf_score": 0.22,
+            "r50_cooldown_s": 1.5,
+            "r50_result_max_age_s": 1.2,
         }
 
     if args.mode == "offline":
