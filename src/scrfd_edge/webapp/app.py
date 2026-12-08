@@ -88,6 +88,20 @@ class SettingsUpdateRequest(BaseModel):
     gated_low_light_clahe: bool | None = None
     low_light_luma_thresh: float | None = Field(default=None, ge=10.0, le=180.0)
     enable_bounded_retry: bool | None = None
+    enable_track_aware_retry: bool | None = None
+    enable_padded_crop_refinement: bool | None = None
+    enable_occlusion_track_memory: bool | None = None
+    enable_staggered_refresh: bool | None = None
+    live_max_embeds_per_frame: int | None = Field(default=None, ge=0, le=16)
+    live_embed_budget_per_sec: float | None = Field(default=None, ge=0.0, le=60.0)
+    live_embed_burst: int | None = Field(default=None, ge=1, le=8)
+    enable_r50_second_opinion: bool | None = None
+    r50_match_thresh: float | None = Field(default=None, ge=0.05, le=0.99)
+    r50_min_unknown_obs: int | None = Field(default=None, ge=1, le=20)
+    r50_min_mbf_score: float | None = Field(default=None, ge=0.0, le=0.99)
+    r50_cooldown_s: float | None = Field(default=None, ge=0.0, le=30.0)
+    r50_result_max_age_s: float | None = Field(default=None, ge=0.1, le=10.0)
+    r50_foreground_first: bool | None = None
     event_cooldown_s: float | None = Field(default=None, ge=0.0, le=3600.0)
     store_snapshots: bool | None = None
     snapshot_retention_days: int | None = Field(default=None, ge=0, le=365)
@@ -144,6 +158,7 @@ def create_app(
     models_dir: Path | str = Path("models"),
     detector_manager: FallbackDetectorManager | None = None,
     embedder: FaceEmbedder | None = None,
+    secondary_embedder: FaceEmbedder | None = None,
     capture_factory: Callable[[str, str], FrameStreamReader] | None = None,
     session_ttl_seconds: int = 8 * 3600,
     cookie_secure: bool | None = None,
@@ -177,6 +192,7 @@ def create_app(
             input_size=init_settings.detector_input_size or "640x384",
         )
 
+    using_default_embedder = embedder is None
     if embedder is None:
         embedder = ArcFaceOnnxEmbedder(
             models_path / "w600k_mbf.onnx",
@@ -184,10 +200,20 @@ def create_app(
             allow_spinning=False,
         )
 
+    if secondary_embedder is None and using_default_embedder:
+        r50_path = models_path / "w600k_r50.onnx"
+        if r50_path.is_file():
+            secondary_embedder = ArcFaceOnnxEmbedder(
+                r50_path,
+                intra_op_num_threads=1,
+                allow_spinning=False,
+            )
+
     pipeline = RecognitionPipeline(
         detector_manager=detector_manager,
         embedder=embedder,
         gallery_store=gallery_store,
+        secondary_embedder=secondary_embedder,
     )
     camera_worker = LiveCameraWorker(
         db=db,
@@ -202,6 +228,7 @@ def create_app(
         db.prune_expired_sessions()
         yield
         camera_worker.stop()
+        pipeline.close()
         if owns_detector:
             detector_manager.close()
         db.close()
@@ -341,6 +368,20 @@ def create_app(
                 "uncertain_det_thresh",
                 "gated_low_light_clahe",
                 "enable_bounded_retry",
+                "enable_track_aware_retry",
+                "enable_padded_crop_refinement",
+                "enable_occlusion_track_memory",
+                "enable_staggered_refresh",
+                "live_max_embeds_per_frame",
+                "live_embed_budget_per_sec",
+                "live_embed_burst",
+                "enable_r50_second_opinion",
+                "r50_match_thresh",
+                "r50_min_unknown_obs",
+                "r50_min_mbf_score",
+                "r50_cooldown_s",
+                "r50_result_max_age_s",
+                "r50_foreground_first",
             ):
                 if k in PRESETS[preset_name]:
                     updates.setdefault(k, PRESETS[preset_name][k])
@@ -520,6 +561,9 @@ def create_app(
                 det_score=float(det.score),
                 image_path=str(sample_file),
             )
+            r50_emb = pipeline.compute_secondary_embedding(crop)
+            if r50_emb is not None:
+                db.set_secondary_embedding(int(sample["id"]), r50_emb)
             added.append(sample)
 
         gallery_store.rebuild_from_db()

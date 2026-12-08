@@ -26,6 +26,20 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "gated_low_light_clahe": True,
     "low_light_luma_thresh": 65.0,
     "enable_bounded_retry": True,
+    "enable_track_aware_retry": False,
+    "enable_padded_crop_refinement": False,
+    "enable_occlusion_track_memory": True,
+    "enable_staggered_refresh": True,
+    "live_max_embeds_per_frame": 1,
+    "live_embed_budget_per_sec": 8.0,
+    "live_embed_burst": 2,
+    "enable_r50_second_opinion": False,
+    "r50_match_thresh": 0.42,
+    "r50_min_unknown_obs": 3,
+    "r50_min_mbf_score": 0.22,
+    "r50_cooldown_s": 1.5,
+    "r50_result_max_age_s": 1.2,
+    "r50_foreground_first": True,
     "preset": PRESET_STANDARD,
     "event_cooldown_s": 15.0,
     "store_snapshots": False,
@@ -95,6 +109,13 @@ class Database:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_samples_person ON enrollment_samples(person_id);
+
+                CREATE TABLE IF NOT EXISTS secondary_embeddings (
+                    sample_id INTEGER PRIMARY KEY REFERENCES enrollment_samples(id) ON DELETE CASCADE,
+                    model_key TEXT NOT NULL DEFAULT 'w600k_r50',
+                    embedding_blob BLOB NOT NULL,
+                    created_at TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS cameras (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -266,6 +287,20 @@ class Database:
             gated_low_light_clahe=bool(d.get("gated_low_light_clahe", True)),
             low_light_luma_thresh=float(d.get("low_light_luma_thresh", 65.0)),
             enable_bounded_retry=bool(d.get("enable_bounded_retry", True)),
+            enable_track_aware_retry=bool(d.get("enable_track_aware_retry", False)),
+            enable_padded_crop_refinement=bool(d.get("enable_padded_crop_refinement", False)),
+            enable_occlusion_track_memory=bool(d.get("enable_occlusion_track_memory", True)),
+            enable_staggered_refresh=bool(d.get("enable_staggered_refresh", True)),
+            live_max_embeds_per_frame=int(d.get("live_max_embeds_per_frame", 1)),
+            live_embed_budget_per_sec=float(d.get("live_embed_budget_per_sec", 8.0)),
+            live_embed_burst=int(d.get("live_embed_burst", 2)),
+            enable_r50_second_opinion=bool(d.get("enable_r50_second_opinion", False)),
+            r50_match_thresh=float(d.get("r50_match_thresh", 0.42)),
+            r50_min_unknown_obs=int(d.get("r50_min_unknown_obs", 3)),
+            r50_min_mbf_score=float(d.get("r50_min_mbf_score", 0.22)),
+            r50_cooldown_s=float(d.get("r50_cooldown_s", 1.5)),
+            r50_result_max_age_s=float(d.get("r50_result_max_age_s", 1.2)),
+            r50_foreground_first=bool(d.get("r50_foreground_first", True)),
             preset=str(d["preset"]),
             event_cooldown_s=float(d["event_cooldown_s"]),
             store_snapshots=bool(d["store_snapshots"]),
@@ -414,6 +449,45 @@ class Database:
                 WHERE p.is_active = 1
                 ORDER BY p.id ASC, s.id ASC
                 """
+            ).fetchall()
+            out: list[tuple[int, str, np.ndarray]] = []
+            for r in rows:
+                emb = np.frombuffer(r["embedding_blob"], dtype=np.float32).copy()
+                out.append((int(r["person_id"]), str(r["person_name"]), emb))
+            return out
+
+    def set_secondary_embedding(
+        self,
+        sample_id: int,
+        embedding: np.ndarray,
+        model_key: str = "w600k_r50",
+    ) -> None:
+        """Persist a secondary-model embedding (e.g. w600k_r50) tied to an enrollment sample."""
+        blob = np.ascontiguousarray(embedding, dtype=np.float32).tobytes()
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO secondary_embeddings(sample_id, model_key, embedding_blob, created_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(sample_id) DO UPDATE SET model_key = excluded.model_key, "
+                "embedding_blob = excluded.embedding_blob, created_at = excluded.created_at",
+                (int(sample_id), str(model_key), blob, now),
+            )
+            self._conn.commit()
+
+    def load_active_secondary_embeddings(self, model_key: str = "w600k_r50") -> list[tuple[int, str, np.ndarray]]:
+        """Load all (person_id, person_name, embedding_512) rows for active people in the secondary model space."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT p.id AS person_id, p.name AS person_name, se.embedding_blob
+                FROM secondary_embeddings se
+                JOIN enrollment_samples s ON s.id = se.sample_id
+                JOIN people p ON p.id = s.person_id
+                WHERE p.is_active = 1 AND se.model_key = ?
+                ORDER BY p.id ASC, s.id ASC
+                """,
+                (str(model_key),),
             ).fetchall()
             out: list[tuple[int, str, np.ndarray]] = []
             for r in rows:
