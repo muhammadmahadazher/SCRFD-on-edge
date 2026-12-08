@@ -101,6 +101,7 @@ class SettingsUpdateRequest(BaseModel):
     r50_min_mbf_score: float | None = Field(default=None, ge=0.0, le=0.99)
     r50_cooldown_s: float | None = Field(default=None, ge=0.0, le=30.0)
     r50_result_max_age_s: float | None = Field(default=None, ge=0.1, le=10.0)
+    r50_foreground_first: bool | None = None
     event_cooldown_s: float | None = Field(default=None, ge=0.0, le=3600.0)
     store_snapshots: bool | None = None
     snapshot_retention_days: int | None = Field(default=None, ge=0, le=365)
@@ -380,6 +381,7 @@ def create_app(
                 "r50_min_mbf_score",
                 "r50_cooldown_s",
                 "r50_result_max_age_s",
+                "r50_foreground_first",
             ):
                 if k in PRESETS[preset_name]:
                     updates.setdefault(k, PRESETS[preset_name][k])

@@ -996,4 +996,201 @@ def test_r50_delayed_result_discard_invariants(tmp_path: Path) -> None:
     db.close()
 
 
+def test_r50_foreground_first_fractional_token_urgent_mbf_and_failed_submit(tmp_path: Path) -> None:
+    """Foreground-first R50 MUST reject fractional tokens (<1.0), defer when urgent MBF waits, and only charge after submit succeeds."""
+    from scrfd_edge.webapp.db import Database
+    from scrfd_edge.webapp.gallery_store import ManagedGalleryStore
+    from scrfd_edge.webapp.pipeline import PipelineSettings, RecognitionPipeline
+
+    tracker = PerTrackTemporalMemory()
+    det = _make_det(200, 180, 340, 360, score=0.90)
+    crop = _make_textured_frame(31)[:112, :112].copy()
+    t0 = 100.0
+    assigns = tracker.step([det])
+    tid = assigns[0][0]
+    tracker.update_fresh_identity(
+        tid, outcome=OUTCOME_UNKNOWN, label=LABEL_UNKNOWN, person_id=None, match_score=0.30, gallery_version=1
+    )
+    for k in range(3):
+        tracker.record_unknown_observation(tid, det=det, aligned_bgr=crop, mbf_score=0.30, now_ts=t0 + 0.05 * k)
+
+    # Simulate active token bucket with a FRACTIONAL token (0.95 < 1.0)
+    tracker._bucket_last_ts = t0 + 0.2
+    tracker._bucket_tokens = 0.95
+
+    cand_frac = tracker.build_r50_job_candidate(
+        tid,
+        gallery_version=1,
+        min_obs=3,
+        min_mbf_score=0.22,
+        r50_match_thresh=0.42,
+        cooldown_s=1.5,
+        budget_per_sec=8.0,
+        foreground_first=True,
+        urgent_mbf_waiting=False,
+        now_ts=t0 + 0.2,
+    )
+    assert cand_frac is None, "Foreground-first R50 MUST NOT admit on a fractional token (0.95 < 1.0)!"
+    assert tracker._bucket_tokens == 0.95
+    assert tracker._tracks[tid].r50_attempted_gallery_version == -1
+
+    # Simulate FULL token (1.05 >= 1.0) but an urgent Tier-0 MBF refresh is waiting -> MUST defer!
+    tracker._bucket_tokens = 1.05
+    cand_urgent = tracker.build_r50_job_candidate(
+        tid,
+        gallery_version=1,
+        min_obs=3,
+        min_mbf_score=0.22,
+        r50_match_thresh=0.42,
+        cooldown_s=1.5,
+        budget_per_sec=8.0,
+        foreground_first=True,
+        urgent_mbf_waiting=True,
+        now_ts=t0 + 0.2,
+    )
+    assert cand_urgent is None, "Foreground-first R50 MUST defer when an urgent MBF refresh is waiting!"
+    assert tracker._bucket_tokens == 1.05
+    assert tracker._tracks[tid].r50_attempted_gallery_version == -1
+
+    # Full token + calm frame -> candidate built WITHOUT mutating token or attempt flag yet!
+    cand_ok = tracker.build_r50_job_candidate(
+        tid,
+        gallery_version=1,
+        min_obs=3,
+        min_mbf_score=0.22,
+        r50_match_thresh=0.42,
+        cooldown_s=1.5,
+        budget_per_sec=8.0,
+        foreground_first=True,
+        urgent_mbf_waiting=False,
+        now_ts=t0 + 0.2,
+    )
+    assert cand_ok is not None
+    # Simulate failed worker.submit(): token and attempt cap remain untouched!
+    assert tracker._bucket_tokens == 1.05
+    assert tracker._tracks[tid].r50_attempted_gallery_version == -1
+
+    # Commit ONLY after submit() succeeds -> charges 1.0 token (>=0.0, zero debt) and marks 1-attempt cap
+    tracker.commit_r50_submission(tid, gallery_version=1, budget_per_sec=8.0, now_ts=cand_ok.submitted_ts)
+    assert abs(tracker._bucket_tokens - 0.05) < 1e-6
+    assert tracker._tracks[tid].r50_attempted_gallery_version == 1
+
+    # Second attempt on same track/gallery MUST be rejected even with full tokens and elapsed cooldown
+    tracker._bucket_tokens = 2.0
+    cand_dup = tracker.build_r50_job_candidate(
+        tid,
+        gallery_version=1,
+        min_obs=3,
+        min_mbf_score=0.22,
+        r50_match_thresh=0.42,
+        cooldown_s=0.0,
+        budget_per_sec=8.0,
+        foreground_first=True,
+        urgent_mbf_waiting=False,
+        now_ts=t0 + 5.0,
+    )
+    assert cand_dup is None
+
+    # End-to-end analyze_frame check: when worker.submit() fails, neither token nor attempt cap is consumed;
+    # and when a brand-new face enters on the same frame, R50 defers to foreground MBF.
+    db = Database(tmp_path / "app.db")
+    store = ManagedGalleryStore(db, tmp_path / "gallery")
+    p_alice = db.create_person("Alice")
+    e_mbf = np.zeros(512, dtype=np.float32); e_mbf[0] = 1.0
+    e_r50 = np.zeros(512, dtype=np.float32); e_r50[1] = 1.0
+    s1 = db.add_enrollment_sample(int(p_alice["id"]), e_mbf, 0.95)
+    db.set_secondary_embedding(int(s1["id"]), e_r50)
+    store.rebuild_from_db()
+
+    class _StubDetMgr:
+        input_size = (640, 384)
+        needs_rgb_uint8 = False
+        def has_secondary_detector(self) -> bool:
+            return False
+
+    class _WeakMbf:
+        input_size = (112, 112)
+        def embed(self, c: np.ndarray) -> np.ndarray:
+            v = np.zeros(512, dtype=np.float32)
+            v[0] = 0.30
+            v[2] = float(np.sqrt(1.0 - 0.09))
+            return v
+
+    class _MockR50:
+        input_size = (112, 112)
+        def embed(self, c: np.ndarray) -> np.ndarray:
+            return e_r50.copy()
+
+    pipe = RecognitionPipeline(
+        detector_manager=_StubDetMgr(),  # type: ignore[arg-type]
+        embedder=_WeakMbf(),
+        gallery_store=store,
+        secondary_embedder=_MockR50(),
+    )
+    det_a = _make_det(160, 180, 300, 360, score=0.90)
+    det_b = _make_det(760, 180, 900, 360, score=0.90)
+    cur_dets = [det_a]
+    pipe.detect_faces = lambda *a, **kw: (cur_dets, {"actual_backend": "cpu", "actual_precision": "FP32", "fallback_active": False, "fallback_reason": None}, 5.0)  # type: ignore[method-assign]
+    frame = _make_textured_frame(41)
+    settings = PipelineSettings(
+        live_embed_cadence=3,
+        live_max_embeds_per_frame=1,
+        live_embed_budget_per_sec=8.0,
+        live_embed_burst=2,
+        enable_occlusion_track_memory=True,
+        enable_r50_second_opinion=True,
+        r50_foreground_first=True,
+        r50_match_thresh=0.42,
+        r50_min_unknown_obs=3,
+        r50_min_mbf_score=0.22,
+        r50_cooldown_s=0.0,
+        r50_result_max_age_s=2.0,
+    )
+    tr2 = PerTrackTemporalMemory()
+    try:
+        # Build 3 fresh MBF Unknown observations on track A while forcing fractional tokens (<1.0)
+        for _ in range(3):
+            tr2._bucket_tokens = 1.4  # after 1.0 MBF debit -> 0.4 fractional token left!
+            r = pipe.analyze_frame(frame, settings, tracker=tr2, live_embed_cadence=1)
+            assert r.r50_submitted == 0  # fractional token MUST NOT admit R50!
+            assert tr2._bucket_tokens >= 0.0  # ZERO token debt!
+
+        # Now track A is eligible; introduce brand-new track B on the same frame with full tokens -> R50 MUST defer!
+        cur_dets = [det_a, det_b]
+        tr2._bucket_tokens = 2.0
+        r_new = pipe.analyze_frame(frame, settings, tracker=tr2, live_embed_cadence=3)
+        assert r_new.r50_submitted == 0  # deferred to urgent entering track B!
+
+        # Force worker.submit() failure on a calm frame -> token & attempt MUST NOT be charged
+        cur_dets = [det_a]
+        tr2._bucket_tokens = 2.0
+        orig_sub = pipe._r50_worker.submit  # type: ignore[union-attr]
+        pipe._r50_worker.submit = lambda job: False  # type: ignore[union-attr,method-assign]
+        r_fail = pipe.analyze_frame(frame, settings, tracker=tr2, live_embed_cadence=3)
+        assert r_fail.r50_submitted == 0
+        assert tr2._bucket_tokens >= 1.9
+        tid_a = r_fail.faces[0].track_id
+        assert tid_a is not None and tr2._tracks[tid_a].r50_attempted_gallery_version == -1
+
+        # Restore worker.submit(): a cadence_refresh frame starting at 1.5 tokens leaves 0.5 fractional token -> MUST defer!
+        pipe._r50_worker.submit = orig_sub  # type: ignore[union-attr,method-assign]
+        tr2._bucket_tokens = 1.5
+        r_cad = pipe.analyze_frame(frame, settings, tracker=tr2, live_embed_cadence=3)
+        assert r_cad.arcface_calls == 1
+        assert r_cad.r50_submitted == 0
+        assert tr2._bucket_tokens >= 0.0
+
+        # Next calm cached frame (arcface_calls==0) with full token (1.5 >= 1.0) -> submits cleanly with zero token debt!
+        tr2._bucket_tokens = 1.5
+        r_sub = pipe.analyze_frame(frame, settings, tracker=tr2, live_embed_cadence=3)
+        assert r_sub.arcface_calls == 0
+        assert r_sub.r50_submitted == 1
+        assert tr2._bucket_tokens >= 0.0
+        assert tr2._tracks[tid_a].r50_attempted_gallery_version == store.version
+    finally:
+        pipe.close()
+        db.close()
+
+
+
 

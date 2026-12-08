@@ -66,13 +66,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "live_max_embeds_per_frame": 1,
         "live_embed_budget_per_sec": 8.0,
         "live_embed_burst": 2,
-        "enable_r50_second_opinion": True,
+        "enable_r50_second_opinion": False,
         "r50_match_thresh": 0.42,
         "r50_min_unknown_obs": 3,
         "r50_min_mbf_score": 0.22,
         "r50_cooldown_s": 1.5,
         "r50_result_max_age_s": 1.2,
-        "description": "Calibrated ~20 FPS default (500M @ 0.45, gated low-light CLAHE, bounded 2.5G retry, occlusion track memory, staggered fair 8/s token-bucket budget with burst=2, 1-embed/frame cap, and selective async R50 second opinion).",
+        "r50_foreground_first": True,
+        "description": "Calibrated ~20 FPS default (500M @ 0.45, gated low-light CLAHE, bounded 2.5G retry, occlusion track memory, staggered fair 8/s token-bucket budget with burst=2 and 1-embed/frame cap; foreground-first async R50 second opinion available opt-in).",
     },
     PRESET_HIGH_SENSITIVITY: {
         "detector_model": MODEL_SCRFD_500M,
@@ -88,13 +89,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "live_max_embeds_per_frame": 1,
         "live_embed_budget_per_sec": 8.0,
         "live_embed_burst": 2,
-        "enable_r50_second_opinion": True,
+        "enable_r50_second_opinion": False,
         "r50_match_thresh": 0.45,
         "r50_min_unknown_obs": 3,
         "r50_min_mbf_score": 0.22,
         "r50_cooldown_s": 1.5,
         "r50_result_max_age_s": 1.2,
-        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE, fair 8/s live budget, conservative match (>=0.52), and selective async R50 second opinion.",
+        "r50_foreground_first": True,
+        "description": "Surfaces uncertain/distant/dim faces (>=0.28) with gated low-light CLAHE, fair 8/s live budget, and conservative match (>=0.52).",
     },
     PRESET_QUALITY: {
         "detector_model": MODEL_SCRFD_25G,
@@ -116,6 +118,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "r50_min_mbf_score": 0.22,
         "r50_cooldown_s": 1.5,
         "r50_result_max_age_s": 1.2,
+        "r50_foreground_first": True,
         "description": "Higher-accuracy SCRFD 2.5G primary detector with padded 720p small-face refinement, occlusion track memory, fair 8/s live budget, and selective async R50 second opinion (~14 FPS).",
     },
 }
@@ -154,12 +157,13 @@ class PipelineSettings:
     live_max_embeds_per_frame: int = 1
     live_embed_budget_per_sec: float = 8.0
     live_embed_burst: int = 2
-    enable_r50_second_opinion: bool = True
+    enable_r50_second_opinion: bool = False
     r50_match_thresh: float = 0.42
     r50_min_unknown_obs: int = 3
     r50_min_mbf_score: float = 0.22
     r50_cooldown_s: float = 1.5
     r50_result_max_age_s: float = 1.2
+    r50_foreground_first: bool = True
     preset: str = PRESET_STANDARD
     event_cooldown_s: float = 15.0
     store_snapshots: bool = False
@@ -272,6 +276,7 @@ class TrackTemporalState:
     max_mbf_unknown_score: float = 0.0
     best_unknown_crop: np.ndarray | None = None
     best_unknown_crop_q: float = -1.0
+    best_unknown_crop_ts: float = 0.0
     r50_attempted_gallery_version: int = -1
     r50_just_applied: bool = False
 
@@ -296,6 +301,7 @@ class TrackTemporalState:
         self.max_mbf_unknown_score = 0.0
         self.best_unknown_crop = None
         self.best_unknown_crop_q = -1.0
+        self.best_unknown_crop_ts = 0.0
         self.r50_attempted_gallery_version = -1
         self.r50_just_applied = False
 
@@ -903,6 +909,7 @@ class PerTrackTemporalMemory:
             st.max_mbf_unknown_score = 0.0
             st.best_unknown_crop = None
             st.best_unknown_crop_q = -1.0
+            st.best_unknown_crop_ts = 0.0
 
     def record_unknown_observation(
         self,
@@ -911,14 +918,22 @@ class PerTrackTemporalMemory:
         det: Detection,
         aligned_bgr: np.ndarray,
         mbf_score: float | None,
+        now_ts: float | None = None,
+        max_crop_age_s: float = 1.2,
     ) -> None:
-        """Record a fresh MBF Unknown observation and retain the single sharpest aligned crop."""
+        """Record a fresh MBF Unknown observation and retain the sharpest recent aligned crop."""
         st = self._tracks.get(track_id)
         if st is None:
             return
+        now = time.monotonic() if now_ts is None else float(now_ts)
         st.unknown_obs_count += 1
         if mbf_score is not None:
             st.max_mbf_unknown_score = max(st.max_mbf_unknown_score, float(mbf_score))
+        # Expire any stale crop older than max_crop_age_s so R50 never evaluates an ancient frame
+        if st.best_unknown_crop is not None and (now - st.best_unknown_crop_ts) > max(0.1, float(max_crop_age_s)):
+            st.best_unknown_crop = None
+            st.best_unknown_crop_q = -1.0
+            st.best_unknown_crop_ts = 0.0
         kps = np.asarray(det.landmarks, dtype=np.float32)
         geom_ok = False
         if kps.shape == (5, 2):
@@ -939,8 +954,9 @@ class PerTrackTemporalMemory:
             if st.best_unknown_crop is None or qscore > st.best_unknown_crop_q:
                 st.best_unknown_crop = aligned_bgr.copy()
                 st.best_unknown_crop_q = qscore
+                st.best_unknown_crop_ts = now
 
-    def try_build_r50_job(
+    def build_r50_job_candidate(
         self,
         track_id: int,
         *,
@@ -950,9 +966,12 @@ class PerTrackTemporalMemory:
         r50_match_thresh: float,
         cooldown_s: float,
         budget_per_sec: float,
+        foreground_first: bool = True,
+        urgent_mbf_waiting: bool = False,
+        max_crop_age_s: float = 1.2,
         now_ts: float | None = None,
     ) -> R50SecondOpinionJob | None:
-        """Check runtime eligibility & shared compute budget; emit at most ONE R50 job per eligible track."""
+        """Pure admission check + job construction; mutates ZERO token/attempt state until commit_r50_submission()."""
         st = self._tracks.get(track_id)
         if st is None:
             return None
@@ -967,15 +986,17 @@ class PerTrackTemporalMemory:
         if st.best_unknown_crop is None:
             return None
         now = time.monotonic() if now_ts is None else float(now_ts)
+        if foreground_first and (now - st.best_unknown_crop_ts) > max(0.1, float(max_crop_age_s)):
+            return None
         if (now - self._r50_last_submit_ts) < max(0.0, float(cooldown_s)):
             return None
-        # Share the live recognition token bucket: never submit R50 while bucket is in urgent deficit
+        if foreground_first and urgent_mbf_waiting:
+            return None
         if float(budget_per_sec) > 0.0 and self._bucket_last_ts is not None:
-            if self._bucket_tokens < 0.0:
+            # Foreground-first requires a FULL shared token (>= 1.0) so R50 NEVER creates token debt
+            min_required = 1.0 if foreground_first else 0.0
+            if self._bucket_tokens < min_required:
                 return None
-            self._bucket_tokens -= 1.0
-        st.r50_attempted_gallery_version = int(gallery_version)
-        self._r50_last_submit_ts = now
         return R50SecondOpinionJob(
             track_id=track_id,
             track_epoch=st.track_epoch,
@@ -985,6 +1006,60 @@ class PerTrackTemporalMemory:
             r50_match_thresh=float(r50_match_thresh),
             submitted_ts=now,
         )
+
+    def commit_r50_submission(
+        self,
+        track_id: int,
+        *,
+        gallery_version: int,
+        budget_per_sec: float,
+        now_ts: float,
+    ) -> None:
+        """Charge the shared token and mark the 1-attempt cap ONLY AFTER worker.submit() succeeds."""
+        st = self._tracks.get(track_id)
+        if st is not None:
+            st.r50_attempted_gallery_version = int(gallery_version)
+        self._r50_last_submit_ts = float(now_ts)
+        if float(budget_per_sec) > 0.0 and self._bucket_last_ts is not None:
+            self._bucket_tokens -= 1.0
+
+    def try_build_r50_job(
+        self,
+        track_id: int,
+        *,
+        gallery_version: int,
+        min_obs: int,
+        min_mbf_score: float,
+        r50_match_thresh: float,
+        cooldown_s: float,
+        budget_per_sec: float,
+        foreground_first: bool = True,
+        urgent_mbf_waiting: bool = False,
+        max_crop_age_s: float = 1.2,
+        now_ts: float | None = None,
+    ) -> R50SecondOpinionJob | None:
+        """Legacy helper: builds and commits immediately (prefer build_r50_job_candidate + commit_r50_submission)."""
+        job = self.build_r50_job_candidate(
+            track_id,
+            gallery_version=gallery_version,
+            min_obs=min_obs,
+            min_mbf_score=min_mbf_score,
+            r50_match_thresh=r50_match_thresh,
+            cooldown_s=cooldown_s,
+            budget_per_sec=budget_per_sec,
+            foreground_first=foreground_first,
+            urgent_mbf_waiting=urgent_mbf_waiting,
+            max_crop_age_s=max_crop_age_s,
+            now_ts=now_ts,
+        )
+        if job is not None:
+            self.commit_r50_submission(
+                track_id,
+                gallery_version=gallery_version,
+                budget_per_sec=budget_per_sec,
+                now_ts=job.submitted_ts,
+            )
+        return job
 
     def apply_r50_result(
         self,
@@ -1039,6 +1114,7 @@ class PerTrackTemporalMemory:
         st.max_mbf_unknown_score = 0.0
         st.best_unknown_crop = None
         st.best_unknown_crop_q = -1.0
+        st.best_unknown_crop_ts = 0.0
         st.r50_just_applied = True
         st.recent_labels.append(res.label)
         if len(st.recent_labels) > 10:
@@ -1951,6 +2027,16 @@ class RecognitionPipeline:
 
         faces: list[FaceResult] = []
         arcface_calls = 0
+        urgent_mbf_waiting = any(
+            (not run and reason == "budget_deferred_uncached")
+            or (
+                is_new
+                or is_reacq
+                or is_cross
+                or reason in ("new_track", "reacquired_track", "ambiguous_crossing", "gallery_changed", "cache_empty", "cache_expired")
+            )
+            for (_tid, _inst, is_new, is_reacq, is_cross), (run, reason, _ac) in zip(track_assignments, refresh_plan)
+        )
         t_emb0 = time.perf_counter()
         for det, (tid, instab, is_new, is_reacq, is_cross), (need_refresh, refresh_reason, allow_cache) in zip(
             dets, track_assignments, refresh_plan
@@ -2084,9 +2170,10 @@ class RecognitionPipeline:
                         det=det,
                         aligned_bgr=crop,
                         mbf_score=match_score,
+                        max_crop_age_s=settings.r50_result_max_age_s,
                     )
-                    if self._r50_worker.can_accept():
-                        r50_job = tracker.try_build_r50_job(
+                    if (not settings.r50_foreground_first) and self._r50_worker.can_accept():
+                        r50_job = tracker.build_r50_job_candidate(
                             tid,
                             gallery_version=gallery_ver,
                             min_obs=settings.r50_min_unknown_obs,
@@ -2094,8 +2181,17 @@ class RecognitionPipeline:
                             r50_match_thresh=settings.r50_match_thresh,
                             cooldown_s=settings.r50_cooldown_s,
                             budget_per_sec=settings.live_embed_budget_per_sec,
+                            foreground_first=False,
+                            urgent_mbf_waiting=False,
+                            max_crop_age_s=settings.r50_result_max_age_s,
                         )
                         if r50_job is not None and self._r50_worker.submit(r50_job):
+                            tracker.commit_r50_submission(
+                                tid,
+                                gallery_version=gallery_ver,
+                                budget_per_sec=settings.live_embed_budget_per_sec,
+                                now_ts=r50_job.submitted_ts,
+                            )
                             r50_submitted += 1
 
             faces.append(
@@ -2116,6 +2212,55 @@ class RecognitionPipeline:
                     wait_frames=track_wait,
                 )
             )
+
+        # Foreground-first R50 admission: after foreground MBF finishes, admit at most ONE eligible
+        # unbroken Unknown track ONLY when no urgent MBF refresh is waiting, a full shared token (>=1.0)
+        # is available, and the 1-worker executor is idle. Charge token & mark attempt ONLY after submit() succeeds.
+        if (
+            tracker is not None
+            and settings.enable_r50_second_opinion
+            and settings.r50_foreground_first
+            and self._r50_worker is not None
+            and getattr(self.gallery_store, "secondary_size", 0) > 0
+            and (not urgent_mbf_waiting)
+            and self._r50_worker.can_accept()
+        ):
+            # Prioritize highest peak MBF similarity among eligible active unbroken tracks on this frame
+            fg_candidates: list[tuple[float, int]] = []
+            for tid, _inst, _is_new, is_reacq, is_cross in track_assignments:
+                if tid is None or is_cross or is_reacq:
+                    continue
+                st_c = tracker._tracks.get(tid)
+                if st_c is None or st_c.cached_outcome == OUTCOME_MATCH:
+                    continue
+                if st_c.r50_attempted_gallery_version == gallery_ver:
+                    continue
+                if st_c.unknown_obs_count >= settings.r50_min_unknown_obs and st_c.max_mbf_unknown_score >= settings.r50_min_mbf_score:
+                    fg_candidates.append((-float(st_c.max_mbf_unknown_score), tid))
+            fg_candidates.sort()
+            for _neg_sc, cand_tid in fg_candidates:
+                r50_job = tracker.build_r50_job_candidate(
+                    cand_tid,
+                    gallery_version=gallery_ver,
+                    min_obs=settings.r50_min_unknown_obs,
+                    min_mbf_score=settings.r50_min_mbf_score,
+                    r50_match_thresh=settings.r50_match_thresh,
+                    cooldown_s=settings.r50_cooldown_s,
+                    budget_per_sec=settings.live_embed_budget_per_sec,
+                    foreground_first=True,
+                    urgent_mbf_waiting=urgent_mbf_waiting,
+                    max_crop_age_s=settings.r50_result_max_age_s,
+                )
+                if r50_job is not None and self._r50_worker.submit(r50_job):
+                    tracker.commit_r50_submission(
+                        cand_tid,
+                        gallery_version=gallery_ver,
+                        budget_per_sec=settings.live_embed_budget_per_sec,
+                        now_ts=r50_job.submitted_ts,
+                    )
+                    r50_submitted += 1
+                    break
+
         embed_total_ms = (time.perf_counter() - t_emb0) * 1000.0
         total_ms = (time.perf_counter() - t_start) * 1000.0
 

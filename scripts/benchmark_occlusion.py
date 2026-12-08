@@ -251,6 +251,32 @@ def extract_clean_reference_boxes(
                     gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": mid_id, "enrolled": True})
                 else:
                     gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": right_id, "enrolled": False})
+        elif role_rule.startswith("kristen_sara:"):
+            _, left_id, right_id = role_rule.split(":")
+            for d in dets:
+                w = float(d.bbox[2] - d.bbox[0])
+                if w < 80.0:
+                    continue  # ignore small background conference banner faces
+                cx = 0.5 * float(d.bbox[0] + d.bbox[2])
+                if cx < 550.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": left_id, "enrolled": True})
+                elif cx >= 800.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": right_id, "enrolled": False})
+        elif role_rule.startswith("four_people:"):
+            _, id1, id2, id3, id4 = role_rule.split(":")
+            for d in dets:
+                w = float(d.bbox[2] - d.bbox[0])
+                if w < 48.0 or float(d.bbox[1]) < 175.0:
+                    continue  # ignore tiny background banner thumbnail
+                cx = 0.5 * float(d.bbox[0] + d.bbox[2])
+                if cx < 450.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": id1, "enrolled": True})
+                elif cx < 720.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": id2, "enrolled": True})
+                elif cx < 1000.0:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": id3, "enrolled": True})
+                else:
+                    gt_list.append({"bbox": [float(v) for v in d.bbox], "identity": id4, "enrolled": False})
         per_frame.append(gt_list)
     return per_frame
 
@@ -467,7 +493,64 @@ def build_split_spec(split: str, videos_dir: Path) -> dict[str, Any]:
                 },
             ],
         }
-    raise ValueError(f"Unknown split {split!r}; choose 'tuning', 'holdout', 'extra_holdout', or 'fresh_derf'.")
+    if split == "fresh_derf2":
+        # Brand-new unseen held-out split from public-domain Xiph Derf 720p videos
+        # (KristenAndSara + FourPeople): 6 brand-new people (4 enrolled, 2 unenrolled), never used in any prior round.
+        return {
+            "split": "fresh_derf2",
+            "distinct_people_enrolled": 4,
+            "distinct_people_unenrolled": 2,
+            "distinct_people_total": 6,
+            "enroll": [
+                {
+                    "identity": "Kristen",
+                    "video": videos_dir / "KristenAndSara_1280x720_60.webm",
+                    "indices": [0, 40, 80],
+                    "crop_half": None,
+                    "crop_rect": (0, 520, 0, 720),
+                },
+                {
+                    "identity": "FP1",
+                    "video": videos_dir / "FourPeople_1280x720_60.webm",
+                    "indices": [0, 60, 120],
+                    "crop_half": None,
+                    "crop_rect": (255, 440, 180, 720),
+                },
+                {
+                    "identity": "FP2",
+                    "video": videos_dir / "FourPeople_1280x720_60.webm",
+                    "indices": [0, 60, 120],
+                    "crop_half": None,
+                    "crop_rect": (460, 690, 180, 720),
+                },
+                {
+                    "identity": "FP3",
+                    "video": videos_dir / "FourPeople_1280x720_60.webm",
+                    "indices": [0, 60, 120],
+                    "crop_half": None,
+                    "crop_rect": (720, 960, 180, 720),
+                },
+            ],
+            "eval_clips": [
+                {
+                    "clip_id": "fresh2_kristen_sara_2p",
+                    "source_video": videos_dir / "KristenAndSara_1280x720_60.webm",
+                    "start_f": 260,
+                    "end_f": 590,
+                    "step": 3,  # 110 frames (Kristen enrolled + Sara unenrolled)
+                    "role_rule": "kristen_sara:Kristen:Sara",
+                },
+                {
+                    "clip_id": "fresh2_four_people_4p",
+                    "source_video": videos_dir / "FourPeople_1280x720_60.webm",
+                    "start_f": 260,
+                    "end_f": 590,
+                    "step": 3,  # 110 frames (3 enrolled FP1..3 + 1 unenrolled FP4)
+                    "role_rule": "four_people:FP1:FP2:FP3:FP4",
+                },
+            ],
+        }
+    raise ValueError(f"Unknown split {split!r}; choose 'tuning', 'holdout', 'extra_holdout', 'fresh_derf', or 'fresh_derf2'.")
 
 
 def generate_occluded_clip_copy(
@@ -719,7 +802,10 @@ def _enroll_split(
         person = db.create_person(e["identity"])
         frames = _read_frames_by_indices(e["video"], e["indices"])
         for fr in frames:
-            if e.get("crop_x_slice") is not None:
+            if e.get("crop_rect") is not None:
+                x0, x1, y0, y1 = e["crop_rect"]
+                fr = fr[y0:y1, x0:x1].copy()
+            elif e.get("crop_x_slice") is not None:
                 x0, x1 = e["crop_x_slice"]
                 fr = fr[:, x0:x1].copy()
             elif e["crop_half"] == "left":
@@ -1440,7 +1526,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Controlled occlusion benchmark & live 720p 20 FPS HTTPS replay evaluator.")
     p.add_argument("--videos-dir", required=True, type=Path)
     p.add_argument("--models-dir", required=True, type=Path)
-    p.add_argument("--split", choices=("tuning", "holdout", "extra_holdout", "fresh_derf"), default="tuning")
+    p.add_argument("--split", choices=("tuning", "holdout", "extra_holdout", "fresh_derf", "fresh_derf2"), default="tuning")
     p.add_argument("--clip-subset", choices=("all", "doorway", "classroom"), default="all")
     p.add_argument("--mode", choices=("offline", "live_https"), default="offline")
     p.add_argument(
@@ -1459,6 +1545,8 @@ def main() -> int:
             "tb_10rps",
             "tb_8rps_no_r50",
             "tb_8rps_r50",
+            "tb_8rps_curr_r50",
+            "tb_8rps_fg_r50",
         ),
         default="standard",
     )
@@ -1581,7 +1669,7 @@ def main() -> int:
             "live_embed_burst": 2,
             "enable_r50_second_opinion": False,
         }
-    elif args.profile == "tb_8rps_r50":
+    elif args.profile in ("tb_8rps_r50", "tb_8rps_curr_r50", "tb_8rps_fg_r50"):
         patch = {
             "preset": PRESET_STANDARD,
             "detector_model": MODEL_SCRFD_500M,
@@ -1604,6 +1692,7 @@ def main() -> int:
             "r50_min_mbf_score": 0.22,
             "r50_cooldown_s": 1.5,
             "r50_result_max_age_s": 1.2,
+            "r50_foreground_first": args.profile != "tb_8rps_curr_r50",
         }
     elif args.profile == "a5_standard":
         patch = {
@@ -1623,7 +1712,7 @@ def main() -> int:
             "enable_r50_second_opinion": False,
         }
     else:
-        # standard default -> frozen 8/s shared token bucket + bounded selective R50 second opinion
+        # standard default -> frozen 8/s shared token bucket (mobile-only Standard; R50 second opinion opt-in)
         patch = {
             "preset": PRESET_STANDARD,
             "detector_model": MODEL_SCRFD_500M,
@@ -1640,12 +1729,13 @@ def main() -> int:
             "live_max_embeds_per_frame": 1,
             "live_embed_budget_per_sec": 8.0,
             "live_embed_burst": 2,
-            "enable_r50_second_opinion": True,
+            "enable_r50_second_opinion": False,
             "r50_match_thresh": 0.42,
             "r50_min_unknown_obs": 3,
             "r50_min_mbf_score": 0.22,
             "r50_cooldown_s": 1.5,
             "r50_result_max_age_s": 1.2,
+            "r50_foreground_first": True,
         }
 
     if args.mode == "offline":
