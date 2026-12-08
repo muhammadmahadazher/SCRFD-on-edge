@@ -211,6 +211,10 @@ class LiveCameraWorker:
 
         self._status: str = "disconnected"
         self._reconnect_count: int = 0
+        self._next_retry_at: float | None = None
+        self._connected_since: str | None = None
+        self._reconnecting_since: str | None = None
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=15)
         self._frames_captured: int = 0
         self._frames_processed: int = 0
         self._frames_displayed: int = 0
@@ -259,6 +263,9 @@ class LiveCameraWorker:
             self._camera_protocol = str(camera.get("protocol") or "rtsp")
             self._status = "connecting"
             self._reconnect_count = 0
+            self._next_retry_at = None
+            self._connected_since = None
+            self._reconnecting_since = None
             self._frames_captured = 0
             self._frames_processed = 0
             self._frames_displayed = 0
@@ -304,6 +311,9 @@ class LiveCameraWorker:
             self._capture_thread = None
             self._process_thread = None
             self._preview_thread = None
+        with self._frame_cond:
+            self._latest_annotated_jpeg = None
+            self._frame_cond.notify_all()
         if cap_t is not None and cap_t.is_alive():
             cap_t.join(timeout=3.0)
         if proc_t is not None and proc_t.is_alive():
@@ -315,9 +325,58 @@ class LiveCameraWorker:
             self._camera_id = None
             self._camera_name = None
             self._camera_url = None
+            self._next_retry_at = None
+            self._connected_since = None
+            self._reconnecting_since = None
             self._fps_timestamps.clear()
+            self._latest_faces = []
             self.db.set_active_camera_flag(None)
             return self.status()
+
+    def test_connection(self, url: str, protocol: str = "rtsp", *, timeout_s: float = 3.5) -> dict[str, Any]:
+        """Probe a camera URL by reading a single decodable frame without disrupting any active stream."""
+        t0 = time.perf_counter()
+        result: dict[str, Any] = {
+            "reachable": False,
+            "protocol": protocol,
+            "url": redact_url(url),
+            "latency_ms": None,
+            "resolution": None,
+            "detail": "Connection timed out.",
+        }
+
+        def _probe() -> None:
+            reader: FrameStreamReader | None = None
+            try:
+                reader = self._capture_factory(url, protocol)
+                ok, frame = reader.read()
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                if not ok or frame is None or frame.size == 0:
+                    result["latency_ms"] = elapsed_ms
+                    result["detail"] = "Connected to stream, but failed to decode a video frame."
+                    return
+                h, w = frame.shape[:2]
+                result["reachable"] = True
+                result["latency_ms"] = elapsed_ms
+                result["resolution"] = f"{w}x{h}"
+                result["detail"] = f"Stream reachable ({w}x{h}, {elapsed_ms:.0f} ms)."
+            except Exception as exc:
+                result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                result["detail"] = f"Connection failed: {exc}"
+            finally:
+                if reader is not None:
+                    try:
+                        reader.release()
+                    except Exception:
+                        pass
+
+        probe_thread = threading.Thread(target=_probe, name="scrfd-cam-probe", daemon=True)
+        probe_thread.start()
+        probe_thread.join(timeout=max(0.5, float(timeout_s)))
+        if probe_thread.is_alive():
+            result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            result["detail"] = f"Timed out after {timeout_s:.1f}s waiting for a frame."
+        return result
 
     def _enqueue_latest(self, frame: np.ndarray) -> None:
         """Bounded latest-frame queue: drop stale unprocessed frame instead of building latency."""
@@ -349,6 +408,10 @@ class LiveCameraWorker:
                 with self._lock:
                     self._status = "connected"
                     self._last_error = None
+                    self._next_retry_at = None
+                    self._reconnecting_since = None
+                    if self._connected_since is None:
+                        self._connected_since = _utc_now_iso()
                 delay = self._reconnect_base_delay_s
 
                 while not self._stop_event.is_set():
@@ -367,6 +430,10 @@ class LiveCameraWorker:
                     self._status = "reconnecting"
                     self._reconnect_count += 1
                     self._last_error = str(exc)
+                    self._connected_since = None
+                    if self._reconnecting_since is None:
+                        self._reconnecting_since = _utc_now_iso()
+                    self._next_retry_at = time.perf_counter() + delay
                 self._stop_event.wait(timeout=delay)
                 delay = min(self._reconnect_max_delay_s, delay * 2.0)
             finally:
@@ -412,7 +479,7 @@ class LiveCameraWorker:
             except queue.Empty:
                 continue
             try:
-                annotated = draw_frame_analysis(frame, analysis, header_text=header)
+                annotated = draw_frame_analysis(frame, analysis, header_text=header, show_header=False)
                 ok_enc, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
                 if ok_enc:
                     with self._frame_cond:
@@ -490,7 +557,7 @@ class LiveCameraWorker:
                                 retention_days=settings.snapshot_retention_days,
                                 max_snapshots=settings.max_snapshots,
                             )
-                        self.db.create_event(
+                        ev = self.db.create_event(
                             source_type="live_camera",
                             source_id=str(cam_id) if cam_id is not None else None,
                             source_name=cam_name,
@@ -506,6 +573,23 @@ class LiveCameraWorker:
                             fallback_active=analysis.fallback_active,
                             snapshot_path=snap_path,
                         )
+                        with self._lock:
+                            self._recent_events.appendleft(
+                                {
+                                    "id": ev["id"],
+                                    "occurred_at": ev["occurred_at"],
+                                    "source_type": ev["source_type"],
+                                    "source_name": ev["source_name"],
+                                    "track_id": ev["track_id"],
+                                    "person_id": ev["person_id"],
+                                    "identity_label": ev["identity_label"],
+                                    "outcome": ev["outcome"],
+                                    "det_score": ev["det_score"],
+                                    "match_score": ev["match_score"],
+                                    "uncertain": ev["uncertain"],
+                                    "has_snapshot": ev["has_snapshot"],
+                                }
+                            )
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"Inference error: {exc}"
@@ -547,13 +631,13 @@ class LiveCameraWorker:
         with self._frame_cond:
             return self._latest_annotated_jpeg
 
-    def iter_mjpeg(self, timeout_s: float = 2.0):
+    def iter_mjpeg(self, timeout_s: float = 1.0):
         last_seq = -1
-        while True:
+        while not self._stop_event.is_set():
             with self._frame_cond:
-                if self._frame_seq == last_seq:
+                if self._frame_seq == last_seq and not self._stop_event.is_set():
                     self._frame_cond.wait(timeout=timeout_s)
-                if self._stop_event.is_set() and self._latest_annotated_jpeg is None:
+                if self._stop_event.is_set():
                     break
                 if self._latest_annotated_jpeg is None:
                     continue
@@ -629,9 +713,17 @@ class LiveCameraWorker:
                 "dropped_frames": self._dropped_frames,
                 "drop_rate_pct": drop_pct,
                 "reconnect_count": self._reconnect_count,
+                "next_retry_in_s": (
+                    round(max(0.0, self._next_retry_at - time.perf_counter()), 1)
+                    if self._next_retry_at is not None and self._status == "reconnecting"
+                    else None
+                ),
+                "connected_since": self._connected_since,
+                "reconnecting_since": self._reconnecting_since,
                 "soc_temp_c": self._read_soc_temp_c(),
                 "last_frame_at": self._last_frame_at,
                 "last_error": self._last_error,
                 "latest_faces": list(self._latest_faces),
+                "recent_events": list(self._recent_events),
                 **det_status,
             }

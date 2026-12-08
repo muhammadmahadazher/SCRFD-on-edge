@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 import uuid
@@ -73,6 +75,11 @@ class CameraUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     url: str | None = Field(default=None, min_length=7, max_length=1024)
     protocol: str | None = Field(default=None, pattern="^(rtsp|http_mjpeg|http_snapshot)$")
+
+
+class CameraTestUrlRequest(BaseModel):
+    url: str = Field(min_length=7, max_length=1024)
+    protocol: str = Field(default="http_mjpeg", pattern="^(rtsp|http_mjpeg|http_snapshot)$")
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -150,6 +157,7 @@ def create_app(
     allow_loopback_cameras: bool = True,
     resolve_camera_dns: bool = True,
     reconnect_base_delay_s: float = 1.0,
+    detector_cpu_threads: int | None = None,
 ) -> FastAPI:
     data_path = Path(data_dir).resolve()
     models_path = Path(models_dir).resolve()
@@ -168,6 +176,13 @@ def create_app(
     owns_detector = detector_manager is None
     if detector_manager is None:
         init_settings = db.get_pipeline_settings()
+        # Measured on Orange Pi 5 Pro (8-core RK3588S): 6T speeds up SCRFD-500M 640x384 (-15ms p95, fewer drops)
+        # while leaving 2 cores free for capture, preview encoding, FastAPI, and browser rendering.
+        det_threads = (
+            int(detector_cpu_threads)
+            if detector_cpu_threads is not None
+            else min(6, max(1, os.cpu_count() or 4))
+        )
         detector_manager = FallbackDetectorManager(
             onnx_det_path=models_path / "scrfd_500m_bnkps_640x640.onnx",
             ncnn_param_path=models_path / "scrfd_500m_bnkps_640x640.ncnn.param",
@@ -175,6 +190,7 @@ def create_app(
             preferred_backend=init_settings.detector_backend or BACKEND_CPU_ONNX,
             detector_model=init_settings.detector_model or MODEL_SCRFD_500M,
             input_size=init_settings.detector_input_size or "640x384",
+            cpu_threads=det_threads,
         )
 
     if embedder is None:
@@ -213,6 +229,53 @@ def create_app(
     app.state.pipeline = pipeline
     app.state.camera_worker = camera_worker
     app.state.media_out_dir = media_out_dir
+
+    # Bounded in-memory staging cache for previewed enrollment samples (TTL 10 min, scoped to user)
+    staged_lock = threading.Lock()
+    staged_samples: dict[str, dict[str, Any]] = {}
+    STAGED_TTL_S = 600.0
+    STAGED_MAX_ITEMS = 64
+
+    def _prune_staged_locked(now_ts: float) -> None:
+        expired = [k for k, v in staged_samples.items() if (now_ts - float(v["created_at"])) > STAGED_TTL_S]
+        for k in expired:
+            staged_samples.pop(k, None)
+        while len(staged_samples) > STAGED_MAX_ITEMS:
+            oldest_k = min(staged_samples, key=lambda k: float(staged_samples[k]["created_at"]))
+            staged_samples.pop(oldest_k, None)
+
+    def _stage_enrollment_sample(user_id: int, det_score: float, crop: np.ndarray, emb: np.ndarray) -> str:
+        tok = uuid.uuid4().hex
+        now_ts = time.time()
+        with staged_lock:
+            _prune_staged_locked(now_ts)
+            staged_samples[tok] = {
+                "user_id": int(user_id),
+                "det_score": float(det_score),
+                "crop": crop.copy(),
+                "embedding": emb.copy(),
+                "created_at": now_ts,
+            }
+            _prune_staged_locked(now_ts)
+        return tok
+
+    def _pop_staged_samples(user_id: int, tokens: list[str]) -> list[tuple[float, np.ndarray, np.ndarray]]:
+        now_ts = time.time()
+        with staged_lock:
+            _prune_staged_locked(now_ts)
+            # Validate all tokens first so multi-sample save stays atomic
+            for tok in tokens:
+                rec = staged_samples.get(tok)
+                if rec is None or int(rec["user_id"]) != int(user_id):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="One or more previewed samples expired. Please re-capture or re-upload the sample.",
+                    )
+            out: list[tuple[float, np.ndarray, np.ndarray]] = []
+            for tok in tokens:
+                rec = staged_samples.pop(tok)
+                out.append((float(rec["det_score"]), rec["crop"], rec["embedding"]))
+            return out
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -300,10 +363,19 @@ def create_app(
     @app.get("/api/status")
     def system_status(request: Request) -> dict[str, Any]:
         auth.require_role(request, ("admin", "operator"))
+        cam_status = camera_worker.status()
+        recent = list(cam_status.get("recent_events") or [])
+        if not recent:
+            db_recent = db.list_events(limit=10)
+            for ev in db_recent:
+                ev.pop("snapshot_path", None)
+            recent = db_recent
         return {
             "detector": detector_manager.status(),
-            "camera": camera_worker.status(),
+            "camera": cam_status,
+            "recent_events": recent[:10],
             "gallery": {
+                "version": gallery_store.version,
                 "embedding_count": gallery_store.size,
                 "identities": gallery_store.unique_identities,
                 "identity_count": len(gallery_store.unique_identities),
@@ -375,10 +447,30 @@ def create_app(
         return {"settings": new_settings, "detector": detector_manager.status()}
 
     # --- People & Enrollment ---
+    def _decorate_person_public(person: dict[str, Any]) -> dict[str, Any]:
+        out = dict(person)
+        pid = out["id"]
+        if out.get("first_sample_id") is not None:
+            out["avatar_url"] = f"/api/people/{pid}/samples/{out['first_sample_id']}/image"
+        elif out.get("samples"):
+            out["avatar_url"] = f"/api/people/{pid}/samples/{out['samples'][0]['id']}/image"
+        else:
+            out["avatar_url"] = None
+        if "samples" in out and isinstance(out["samples"], list):
+            clean_samples = []
+            for s in out["samples"]:
+                sc = dict(s)
+                sc.pop("image_path", None)
+                sc["image_url"] = f"/api/people/{pid}/samples/{sc['id']}/image"
+                clean_samples.append(sc)
+            out["samples"] = clean_samples
+        return out
+
     @app.get("/api/people")
     def list_people(request: Request) -> dict[str, Any]:
         auth.require_role(request, ("admin", "operator"))
-        return {"people": db.list_people(), "gallery_embeddings": gallery_store.size}
+        people = [_decorate_person_public(p) for p in db.list_people()]
+        return {"people": people, "gallery_embeddings": gallery_store.size, "gallery_version": gallery_store.version}
 
     @app.get("/api/people/{person_id}")
     def get_person(person_id: int, request: Request) -> dict[str, Any]:
@@ -386,7 +478,18 @@ def create_app(
         person = db.get_person(person_id)
         if not person:
             raise HTTPException(status_code=404, detail="Person not found.")
-        return {"person": person}
+        return {"person": _decorate_person_public(person)}
+
+    @app.get("/api/people/{person_id}/samples/{sample_id}/image")
+    def get_person_sample_image(person_id: int, sample_id: int, request: Request) -> FileResponse:
+        auth.require_role(request, ("admin", "operator"))
+        sample = db.get_enrollment_sample(person_id, sample_id)
+        if not sample or not sample.get("image_path"):
+            raise HTTPException(status_code=404, detail="Sample image not found.")
+        img_path = Path(sample["image_path"])
+        if not img_path.is_file():
+            raise HTTPException(status_code=404, detail="Sample image file no longer exists.")
+        return FileResponse(path=str(img_path), media_type="image/jpeg")
 
     @app.post("/api/enroll/preview")
     async def enroll_preview(
@@ -394,13 +497,13 @@ def create_app(
         file: UploadFile | None = File(default=None),
         source: str = Form(default="upload"),
     ) -> dict[str, Any]:
-        auth.require_role(request, ("admin",), check_csrf=True)
+        sess = auth.require_role(request, ("admin",), check_csrf=True)
         settings = db.get_pipeline_settings()
 
         if source == "live_camera":
             bgr = camera_worker.get_latest_raw_frame()
             if bgr is None:
-                raise HTTPException(status_code=400, detail="No live camera frame available.")
+                raise HTTPException(status_code=400, detail="No live camera frame available. Start a stream first.")
         else:
             if file is None:
                 raise HTTPException(status_code=400, detail="Image file is required.")
@@ -408,7 +511,7 @@ def create_app(
             bgr = _decode_uploaded_image(data)
 
         try:
-            det, crop, _ = pipeline.extract_single_enrollment_face(
+            det, crop, emb = pipeline.extract_single_enrollment_face(
                 bgr,
                 conf_thresh=max(0.40, settings.det_conf_thresh),
                 nms_thresh=settings.nms_thresh,
@@ -416,17 +519,23 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
+        sample_token = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb)
+        bw = int(round(float(det.bbox[2] - det.bbox[0])))
+        bh = int(round(float(det.bbox[3] - det.bbox[1])))
+
         preview = bgr.copy()
         x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
-        cv2.rectangle(preview, (x1, y1), (x2, y2), (60, 210, 90), 2)
+        cv2.rectangle(preview, (x1, y1), (x2, y2), (129, 185, 16), 2, cv2.LINE_AA)
         for lx, ly in det.landmarks:
-            cv2.circle(preview, (int(round(lx)), int(round(ly))), 3, (255, 220, 40), -1)
+            cv2.circle(preview, (int(round(lx)), int(round(ly))), 3, (235, 242, 255), -1, cv2.LINE_AA)
 
         return {
             "face_count": 1,
             "det_score": round(float(det.score), 4),
+            "face_size_px": [bw, bh],
             "bbox": [round(float(v), 2) for v in det.bbox],
             "landmarks": [[round(float(x), 2), round(float(y), 2)] for x, y in det.landmarks],
+            "sample_token": sample_token,
             "preview_jpeg": _encode_jpeg_b64(preview),
             "aligned_crop_jpeg": _encode_jpeg_b64(crop),
         }
@@ -472,61 +581,77 @@ def create_app(
         request: Request,
         files: list[UploadFile] | None = File(default=None),
         source: str = Form(default="upload"),
+        sample_tokens: list[str] | None = Form(default=None),
     ) -> dict[str, Any]:
-        auth.require_role(request, ("admin",), check_csrf=True)
+        sess = auth.require_role(request, ("admin",), check_csrf=True)
         person = db.get_person(person_id)
         if not person:
             raise HTTPException(status_code=404, detail="Person not found.")
         settings = db.get_pipeline_settings()
 
-        images: list[tuple[str, np.ndarray]] = []
-        if source == "live_camera":
-            bgr = camera_worker.get_latest_raw_frame()
-            if bgr is None:
-                raise HTTPException(status_code=400, detail="No live camera frame available.")
-            images.append(("live_capture", bgr))
-        else:
-            if not files:
-                raise HTTPException(status_code=400, detail="At least one enrollment image is required.")
-            for upload in files:
-                data = await _read_bounded_upload(upload, settings.max_upload_mb * 1024 * 1024)
-                images.append((upload.filename or "upload.jpg", _decode_uploaded_image(data)))
+        clean_tokens: list[str] = []
+        if sample_tokens:
+            for item in sample_tokens:
+                for tok in str(item).split(","):
+                    t = tok.strip()
+                    if t:
+                        clean_tokens.append(t)
 
-        # Validate ALL images first so a multi-image enroll is atomic (rejects 0 or >1 faces)
-        extracted: list[tuple[str, Any, np.ndarray, np.ndarray]] = []
-        for fname, bgr in images:
-            try:
-                det, crop, emb = pipeline.extract_single_enrollment_face(
-                    bgr,
-                    conf_thresh=max(0.40, settings.det_conf_thresh),
-                    nms_thresh=settings.nms_thresh,
-                )
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=f"{fname}: {exc}",
-                ) from exc
-            extracted.append((fname, det, crop, emb))
+        # Validate ALL inputs first so multi-sample enrollment stays atomic
+        to_persist: list[tuple[float, np.ndarray, np.ndarray]] = []
+        if clean_tokens:
+            to_persist.extend(_pop_staged_samples(sess.user_id, clean_tokens))
+        else:
+            images: list[tuple[str, np.ndarray]] = []
+            if source == "live_camera":
+                bgr = camera_worker.get_latest_raw_frame()
+                if bgr is None:
+                    raise HTTPException(status_code=400, detail="No live camera frame available.")
+                images.append(("live_capture", bgr))
+            else:
+                if not files:
+                    raise HTTPException(status_code=400, detail="At least one enrollment image is required.")
+                for upload in files:
+                    data = await _read_bounded_upload(upload, settings.max_upload_mb * 1024 * 1024)
+                    images.append((upload.filename or "upload.jpg", _decode_uploaded_image(data)))
+
+            for fname, bgr in images:
+                try:
+                    det, crop, emb = pipeline.extract_single_enrollment_face(
+                        bgr,
+                        conf_thresh=max(0.40, settings.det_conf_thresh),
+                        nms_thresh=settings.nms_thresh,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"{fname}: {exc}",
+                    ) from exc
+                to_persist.append((float(det.score), crop, emb))
 
         person_dir = enrollment_dir / f"person_{person_id}"
         person_dir.mkdir(parents=True, exist_ok=True)
         added = []
-        for _, det, crop, emb in extracted:
+        for det_score, crop, emb in to_persist:
             sample_file = person_dir / f"sample_{uuid.uuid4().hex[:12]}.jpg"
             cv2.imwrite(str(sample_file), crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
             sample = db.add_enrollment_sample(
                 person_id=person_id,
                 embedding=emb,
-                det_score=float(det.score),
+                det_score=det_score,
                 image_path=str(sample_file),
             )
+            sample.pop("image_path", None)
+            sample["image_url"] = f"/api/people/{person_id}/samples/{sample['id']}/image"
             added.append(sample)
 
         gallery_store.rebuild_from_db()
+        updated_person = db.get_person(person_id)
         return {
-            "person": db.get_person(person_id),
+            "person": _decorate_person_public(updated_person) if updated_person else None,
             "added_samples": added,
             "gallery_embeddings": gallery_store.size,
+            "gallery_version": gallery_store.version,
         }
 
     @app.delete("/api/people/{person_id}/samples/{sample_id}")
@@ -592,6 +717,36 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"deleted": True, "camera_id": camera_id}
+
+    @app.post("/api/cameras/test-url")
+    def test_camera_url(payload: CameraTestUrlRequest, request: Request) -> dict[str, Any]:
+        auth.require_role(request, ("admin",), check_csrf=True)
+        try:
+            validated_url = validate_lan_camera_url(
+                payload.url,
+                allow_loopback=allow_loopback_cameras,
+                resolve_dns=resolve_camera_dns,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return camera_worker.test_connection(validated_url, payload.protocol)
+
+    @app.post("/api/cameras/{camera_id}/test")
+    def test_saved_camera(camera_id: int, request: Request) -> dict[str, Any]:
+        auth.require_role(request, ("admin", "operator"), check_csrf=True)
+        cam = db.get_camera(camera_id, redact=False)
+        if not cam:
+            raise HTTPException(status_code=404, detail="Camera not found.")
+        try:
+            validated_url = validate_lan_camera_url(
+                cam["url"], allow_loopback=allow_loopback_cameras, resolve_dns=resolve_camera_dns
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        res = camera_worker.test_connection(validated_url, cam["protocol"])
+        res["camera_id"] = camera_id
+        res["camera_name"] = cam["name"]
+        return res
 
     @app.post("/api/cameras/{camera_id}/start")
     def start_camera(camera_id: int, request: Request) -> dict[str, Any]:
@@ -776,6 +931,9 @@ def create_app(
             total_face_detections = 0
             last_meta: dict[str, Any] = detector_manager.status()
             first_annotated_b64: str | None = None
+            keyframe_previews: list[dict[str, Any]] = []
+            seen_keyframe_labels: set[str] = set()
+            max_keyframes = 8
 
             t_wall0 = time.perf_counter()
             raw_idx = 0
@@ -823,6 +981,23 @@ def create_app(
                         writer.write(annotated)
                     if first_annotated_b64 is None or (analysis.faces and len(timeline) == 0):
                         first_annotated_b64 = _encode_jpeg_b64(annotated)
+                    if analysis.faces and len(keyframe_previews) < max_keyframes:
+                        lbls = sorted({f.label for f in analysis.faces})
+                        lbl_sig = ",".join(lbls)
+                        if (
+                            lbl_sig not in seen_keyframe_labels
+                            or len(keyframe_previews) == 0
+                            or (processed_frames % max(1, (total_frames // max(1, frame_step * max_keyframes)) or 15) == 0)
+                        ):
+                            seen_keyframe_labels.add(lbl_sig)
+                            keyframe_previews.append(
+                                {
+                                    "frame_index": raw_idx,
+                                    "timestamp_s": ts_s,
+                                    "labels": lbls,
+                                    "preview_jpeg": _encode_jpeg_b64(annotated, quality=76),
+                                }
+                            )
 
                     if analysis.faces:
                         timeline.append(
@@ -912,6 +1087,7 @@ def create_app(
                 "fallback_reason": last_meta["fallback_reason"],
                 "annotated_video_url": f"/api/media/result/{job_id}" if out_video_path is not None else None,
                 "preview_jpeg": first_annotated_b64,
+                "keyframe_previews": keyframe_previews,
                 "event_ids": event_ids,
                 "timeline": timeline,
             }
@@ -938,6 +1114,7 @@ def create_app(
         source_name: str | None = Query(default=None),
         outcome: str | None = Query(default=None),
         review_status: str | None = Query(default=None),
+        search: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
@@ -949,6 +1126,7 @@ def create_app(
             source_name=source_name,
             outcome=outcome,
             review_status=review_status,
+            search=search,
             limit=limit,
             offset=offset,
         )

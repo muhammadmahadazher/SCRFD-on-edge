@@ -3,290 +3,700 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SCRFD-on-Edge | Entry Monitoring &amp; Voluntary Attendance</title>
+  <title>SCRFD-on-Edge · Operator Console</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div id="login-view" class="login-container hidden">
-    <div class="login-card">
-      <h1>SCRFD-on-Edge</h1>
-      <p class="subtitle">Local Staffed Entry Monitoring &amp; Voluntary Attendance</p>
-      <div id="bootstrap-notice" class="banner banner-warn hidden">
-        No local admin user exists yet. Run <code>python scripts/run_webapp.py bootstrap-admin --username admin</code> on the Orange Pi shell first.
+  <!-- LOGIN VIEW -->
+  <main id="login-view" class="login-shell hidden" aria-label="Sign in">
+    <section class="login-card">
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7V5a2 2 0 0 1 2-2h2" /><path d="M17 3h2a2 2 0 0 1 2 2v2" />
+            <path d="M21 17v2a2 2 0 0 1-2 2h-2" /><path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+            <circle cx="12" cy="11" r="3" /><path d="M7.5 18a5.5 5.5 0 0 1 9 0" />
+          </svg>
+        </span>
+        <div>
+          <h1>SCRFD-on-Edge</h1>
+          <p class="subtitle">Local Entry Monitoring &amp; Voluntary Attendance</p>
+        </div>
       </div>
-      <form id="login-form">
-        <label>Username <input type="text" id="login-username" required autocomplete="username" /></label>
-        <label>Password <input type="password" id="login-password" required autocomplete="current-password" /></label>
-        <button type="submit" class="btn btn-primary">Sign In</button>
-        <div id="login-error" class="error-text"></div>
-      </form>
-    </div>
-  </div>
 
-  <div id="app-view" class="hidden">
-    <header class="topbar">
-      <div class="brand">
-        <span class="dot"></span>
-        <strong>SCRFD-on-Edge</strong>
-        <span id="backend-pill" class="pill">Loading backend...</span>
+      <div id="bootstrap-notice" class="alert alert-warn hidden" role="status">
+        No local admin account exists yet. Run
+        <code>python scripts/run_webapp.py bootstrap-admin --username admin</code>
+        on the Orange Pi first.
       </div>
+
+      <form id="login-form" class="stack-md" novalidate>
+        <div class="field">
+          <label for="login-username">Username</label>
+          <input type="text" id="login-username" name="username" required autocomplete="username" placeholder="admin" />
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input type="password" id="login-password" name="password" required autocomplete="current-password" placeholder="Enter password" />
+        </div>
+        <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
+        <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block">Sign In</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- MAIN APPLICATION SHELL -->
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="#live" id="brand-home-link" class="brand-link" aria-label="SCRFD-on-Edge Home">
+          <span class="brand-mark brand-mark-sm" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 7V5a2 2 0 0 1 2-2h2" /><path d="M17 3h2a2 2 0 0 1 2 2v2" />
+              <path d="M21 17v2a2 2 0 0 1-2 2h-2" /><path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+              <circle cx="12" cy="11" r="3" />
+            </svg>
+          </span>
+          <span class="brand-name">SCRFD-on-Edge</span>
+        </a>
+        <span id="header-live-indicator" class="status-chip status-idle" title="Live stream status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="header-live-label">Idle</span>
+        </span>
+      </div>
+
+      <nav class="primary-nav" role="tablist" aria-label="Primary sections">
+        <button type="button" class="nav-tab active" role="tab" aria-selected="true" aria-controls="tab-live" data-tab="live">
+          Live Monitor
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-people" data-tab="people">
+          People <span id="nav-people-count" class="nav-count">0</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-media" data-tab="media">
+          Photos &amp; Clips
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-events" data-tab="events">
+          Event History
+        </button>
+      </nav>
+
       <div class="topbar-right">
-        <span id="user-badge" class="pill pill-role"></span>
-        <button id="logout-btn" class="btn btn-ghost">Sign Out</button>
+        <button type="button" id="open-settings-btn" class="btn btn-icon admin-only" title="Advanced Settings" aria-label="Advanced Settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+        <span id="user-badge" class="user-pill"></span>
+        <button type="button" id="logout-btn" class="btn btn-ghost btn-sm">Sign Out</button>
       </div>
     </header>
 
-    <div id="fallback-banner" class="banner banner-warn hidden"></div>
+    <div id="fallback-banner" class="global-banner alert alert-warn hidden" role="status"></div>
 
-    <nav class="tabs">
-      <button class="tab active" data-tab="live">Live Monitor</button>
-      <button class="tab" data-tab="media">Photos &amp; Clips</button>
-      <button class="tab" data-tab="events">Event History</button>
-      <button class="tab" data-tab="people">People &amp; Enrollment</button>
-      <button class="tab admin-only" data-tab="settings">Cameras &amp; Settings</button>
-    </nav>
+    <main class="workspace">
+      <!-- 1. LIVE MONITOR -->
+      <section id="tab-live" class="tab-panel active" role="tabpanel" aria-label="Live Monitor">
+        <div class="monitor-toolbar">
+          <div class="source-controls">
+            <label for="live-source-select" class="sr-only">Saved stream source</label>
+            <select id="live-source-select" class="select-source" aria-label="Saved stream source"></select>
+            <button type="button" id="quick-add-source-btn" class="btn btn-ghost btn-sm admin-only" title="Add stream source">+ Source</button>
+          </div>
+          <div class="action-controls">
+            <button type="button" id="test-source-btn" class="btn btn-secondary">Test Connection</button>
+            <button type="button" id="start-stream-btn" class="btn btn-primary admin-only">Start</button>
+            <button type="button" id="stop-stream-btn" class="btn btn-danger-outline admin-only" disabled>Stop</button>
+          </div>
+        </div>
 
-    <main class="content">
-      <!-- LIVE MONITOR -->
-      <section id="tab-live" class="tab-panel active">
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <h2>Live Camera Feed</h2>
-              <span id="live-status-pill" class="pill">disconnected</span>
+        <div id="connection-test-banner" class="alert hidden" role="status"></div>
+
+        <div class="monitor-grid">
+          <!-- Primary Video Canvas -->
+          <div class="video-panel">
+            <div class="video-stage">
+              <img id="live-stream-img" alt="Live camera annotated feed" class="hidden" />
+
+              <div id="live-overlay-badge" class="video-hud-badge status-idle">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="live-overlay-badge-text">Stopped</span>
+              </div>
+
+              <!-- Reconnect overlay -->
+              <div id="reconnect-overlay" class="reconnect-overlay hidden" role="status" aria-live="polite">
+                <span class="spinner spinner-amber" aria-hidden="true"></span>
+                <div class="reconnect-copy">
+                  <strong id="reconnect-title">Connection interrupted — reconnecting…</strong>
+                  <span id="reconnect-detail" class="muted"></span>
+                </div>
+              </div>
+
+              <!-- Empty / Stopped placeholder -->
+              <div id="live-placeholder" class="video-empty-state">
+                <div class="empty-icon" aria-hidden="true">
+                  <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14v-4z" />
+                    <rect x="3" y="6" width="12" height="12" rx="2" />
+                  </svg>
+                </div>
+                <h2 id="live-empty-title">Live Monitor Ready</h2>
+                <p id="live-empty-desc" class="muted">Select a saved stream source above and click Start to monitor incoming faces in real time.</p>
+                <div class="empty-actions">
+                  <button type="button" id="empty-start-btn" class="btn btn-primary admin-only">Start Selected Source</button>
+                  <button type="button" id="empty-goto-media-btn" class="btn btn-ghost">Test with Photos &amp; Clips</button>
+                </div>
+              </div>
             </div>
-            <div class="stream-frame">
-              <img id="live-stream-img" alt="Live camera annotated stream" class="hidden" />
-              <div id="live-placeholder" class="placeholder">No active camera stream. An admin can start a configured LAN camera below.</div>
+
+            <div class="telemetry-strip" aria-label="Live stream metrics">
+              <div class="metric-cell metric-primary">
+                <span class="metric-label">Displayed FPS</span>
+                <strong id="live-displayed-fps" class="metric-value mono">0.0</strong>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label">Stream Status</span>
+                <strong id="live-status-text" class="metric-value">Stopped</strong>
+                <span id="live-resolution-sub" class="metric-sub mono">—</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label">Latency (p95)</span>
+                <strong id="live-p95-ms" class="metric-value mono">—</strong>
+                <span id="live-backend-sub" class="metric-sub">CPU FP32</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label">Dropped</span>
+                <strong id="live-dropped" class="metric-value mono">0</strong>
+                <span id="live-reconnects-sub" class="metric-sub mono">0 reconnects</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label">Live Gallery</span>
+                <strong id="live-gallery-count" class="metric-value mono">0</strong>
+                <span id="live-gallery-sub" class="metric-sub">registered</span>
+              </div>
             </div>
-            <div class="metrics-row">
-              <div><small>Processed FPS</small><strong id="live-fps">0.0</strong></div>
-              <div><small>Backend / Precision</small><strong id="live-backend">-</strong></div>
-              <div><small>Dropped</small><strong id="live-dropped">0</strong></div>
-              <div><small>Reconnects</small><strong id="live-reconnects">0</strong></div>
-            </div>
-            <div id="live-error" class="error-text"></div>
           </div>
 
-          <div class="card">
-            <h2>Live Controls &amp; Detections</h2>
-            <div class="admin-only control-row">
-              <select id="quick-camera-select"></select>
-              <button id="quick-start-cam" class="btn btn-primary">Start Feed</button>
-              <button id="quick-stop-cam" class="btn btn-danger">Stop Feed</button>
-            </div>
-            <h3>Current Frame Faces</h3>
-            <div id="live-faces-list" class="list-box"><p class="muted">Waiting for frames...</p></div>
-            <h3>Gallery Summary</h3>
-            <p id="gallery-summary" class="muted">-</p>
-          </div>
+          <!-- Compact Operator Side Panel -->
+          <aside class="monitor-rail" aria-label="Live tracks and recent matches">
+            <section class="panel-card">
+              <div class="panel-head">
+                <h2>In Frame</h2>
+                <span id="in-frame-count" class="pill pill-subtle mono">0</span>
+              </div>
+              <div id="live-faces-list" class="tracks-list">
+                <p class="empty-inline">No faces detected in frame.</p>
+              </div>
+            </section>
+
+            <section class="panel-card panel-card-grow">
+              <div class="panel-head">
+                <h2>Recent Matches</h2>
+                <button type="button" id="goto-events-link" class="btn-link">All events →</button>
+              </div>
+              <div id="recent-matches-list" class="recent-list">
+                <p class="empty-inline">Match and unknown events will appear here.</p>
+              </div>
+            </section>
+          </aside>
         </div>
       </section>
 
-      <!-- PHOTOS & CLIPS -->
-      <section id="tab-media" class="tab-panel">
-        <div class="grid-2">
-          <div class="card">
-            <h2>Analyze Photo</h2>
-            <form id="photo-form">
-              <label>Photo (JPG/PNG) <input type="file" id="photo-file" accept="image/*" required /></label>
-              <button type="submit" class="btn btn-primary">Analyze Photo</button>
-            </form>
-            <div id="photo-result" class="result-box"></div>
+      <!-- 2. PEOPLE DIRECTORY -->
+      <section id="tab-people" class="tab-panel" role="tabpanel" aria-label="People Directory">
+        <div class="section-header">
+          <div>
+            <h1>People Directory</h1>
+            <p id="people-gallery-subtitle" class="muted">Loading registered people…</p>
           </div>
+          <div class="section-actions">
+            <div class="search-wrap">
+              <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
+              </svg>
+              <input type="search" id="people-search" class="search-input" placeholder="Search people…" aria-label="Search registered people" />
+            </div>
+            <button type="button" id="open-register-btn" class="btn btn-primary admin-only">+ Register Person</button>
+          </div>
+        </div>
 
-          <div class="card">
-            <h2>Analyze Recorded Clip</h2>
-            <form id="video-form">
-              <label>Video Clip (MP4/MKV) <input type="file" id="video-file" accept="video/*" required /></label>
-              <label>Frame Sampling (1 = every frame offline)
-                <input type="number" id="video-frame-step" min="1" max="60" value="1" />
+        <div id="people-grid" class="people-grid" aria-live="polite"></div>
+      </section>
+
+      <!-- 3. PHOTOS & CLIPS -->
+      <section id="tab-media" class="tab-panel" role="tabpanel" aria-label="Photos and Clips">
+        <div class="section-header">
+          <div>
+            <h1>Photos &amp; Clips</h1>
+            <p class="muted">Camera-free testing using the live gallery and verified CPU recognition pipeline.</p>
+          </div>
+        </div>
+
+        <div class="media-grid">
+          <!-- Photo Analysis -->
+          <section class="panel-card">
+            <div class="panel-head">
+              <h2>Analyze Photo</h2>
+              <span class="pill pill-subtle">JPG · PNG · WebP</span>
+            </div>
+            <form id="photo-form" class="stack-md">
+              <label for="photo-file" class="dropzone" id="photo-dropzone">
+                <input type="file" id="photo-file" accept="image/*" required class="sr-only" />
+                <span class="dropzone-title" id="photo-file-label">Drop a photo here or click to browse</span>
+                <span class="dropzone-hint">Detects all faces and matches them against registered people</span>
               </label>
-              <button type="submit" class="btn btn-primary">Analyze Clip</button>
+              <button type="submit" id="photo-submit-btn" class="btn btn-primary">Analyze Photo</button>
             </form>
-            <div id="video-result" class="result-box"></div>
-          </div>
+            <div id="photo-result" class="analysis-result"></div>
+          </section>
+
+          <!-- Video Clip Replay Analysis -->
+          <section class="panel-card">
+            <div class="panel-head">
+              <h2>Analyze Recorded Clip</h2>
+              <span class="pill pill-subtle">MP4 · WebM · MKV</span>
+            </div>
+            <form id="video-form" class="stack-md">
+              <label for="video-file" class="dropzone" id="video-dropzone">
+                <input type="file" id="video-file" accept="video/*" required class="sr-only" />
+                <span class="dropzone-title" id="video-file-label">Drop a video clip here or click to browse</span>
+                <span class="dropzone-hint">Runs tracking, generates annotated keyframes &amp; downloadable MP4</span>
+              </label>
+              <div class="inline-row">
+                <div class="field field-compact">
+                  <label for="video-frame-step">Frame Sampling</label>
+                  <select id="video-frame-step">
+                    <option value="1">Every frame (most thorough)</option>
+                    <option value="2">Every 2nd frame (2× faster)</option>
+                    <option value="3">Every 3rd frame (3× faster)</option>
+                    <option value="5">Every 5th frame (quick scan)</option>
+                  </select>
+                </div>
+                <button type="submit" id="video-submit-btn" class="btn btn-primary">Analyze Clip</button>
+              </div>
+            </form>
+            <div id="video-result" class="analysis-result"></div>
+          </section>
         </div>
       </section>
 
-      <!-- EVENT HISTORY -->
-      <section id="tab-events" class="tab-panel">
-        <div class="card">
-          <div class="card-head">
-            <h2>Event History</h2>
-            <button id="refresh-events-btn" class="btn btn-ghost">Refresh</button>
+      <!-- 4. EVENT HISTORY -->
+      <section id="tab-events" class="tab-panel" role="tabpanel" aria-label="Event History">
+        <div class="section-header">
+          <div>
+            <h1>Event History</h1>
+            <p class="muted">Confirmed matches, unknown appearances, and review actions across live streams, photos, and clips.</p>
           </div>
+          <div class="section-actions">
+            <button type="button" id="refresh-events-btn" class="btn btn-secondary">Refresh</button>
+          </div>
+        </div>
+
+        <section class="panel-card">
           <div class="filter-bar">
-            <select id="filter-source">
+            <div class="search-wrap search-grow">
+              <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
+              </svg>
+              <input type="search" id="filter-search" class="search-input" placeholder="Search name or source…" aria-label="Search events" />
+            </div>
+            <select id="filter-source" aria-label="Filter by source">
               <option value="">All Sources</option>
-              <option value="live_camera">Live Camera</option>
+              <option value="live_camera">Live Stream</option>
               <option value="photo">Photo</option>
-              <option value="video_clip">Recorded Clip</option>
+              <option value="video_clip">Video Clip</option>
             </select>
-            <select id="filter-outcome">
+            <select id="filter-outcome" aria-label="Filter by outcome">
               <option value="">All Outcomes</option>
-              <option value="match">Match</option>
+              <option value="match">Matched</option>
               <option value="unknown">Unknown</option>
               <option value="no_face">No Face</option>
             </select>
-            <select id="filter-review">
-              <option value="">All Review States</option>
+            <select id="filter-review" aria-label="Filter by review status">
+              <option value="">All Reviews</option>
               <option value="pending">Pending</option>
               <option value="confirmed">Confirmed</option>
               <option value="dismissed">Dismissed</option>
             </select>
-            <input type="datetime-local" id="filter-start" title="Start time (UTC)" />
-            <input type="datetime-local" id="filter-end" title="End time (UTC)" />
-            <button id="apply-filters-btn" class="btn btn-primary">Apply</button>
+            <button type="button" id="apply-filters-btn" class="btn btn-primary btn-sm">Apply</button>
           </div>
+
           <div class="table-wrap">
-            <table>
+            <table class="events-table">
               <thead>
                 <tr>
-                  <th>Time (UTC)</th>
-                  <th>Source</th>
                   <th>Identity</th>
-                  <th>Scores</th>
-                  <th>Backend</th>
+                  <th>Time</th>
+                  <th>Source</th>
+                  <th>Confidence</th>
                   <th>Review</th>
-                  <th>Actions</th>
+                  <th class="col-actions">Actions</th>
                 </tr>
               </thead>
               <tbody id="events-tbody"></tbody>
             </table>
           </div>
-        </div>
+        </section>
       </section>
 
-      <!-- PEOPLE & ENROLLMENT -->
-      <section id="tab-people" class="tab-panel">
-        <div class="grid-2">
-          <div class="card admin-only">
-            <h2>Enroll Person</h2>
-            <form id="create-person-form">
-              <label>Full Name <input type="text" id="person-name" required /></label>
-              <label>Notes (optional) <input type="text" id="person-notes" /></label>
-              <button type="submit" class="btn btn-primary">Create Person</button>
-            </form>
-            <hr />
-            <h3>Preview &amp; Add Face Samples</h3>
-            <label>Select Person <select id="enroll-person-select"></select></label>
-            <label>Images (single face per image; multiple files supported)
-              <input type="file" id="enroll-files" accept="image/*" multiple />
-            </label>
-            <div class="control-row">
-              <button id="enroll-preview-btn" class="btn btn-ghost">Preview First Image</button>
-              <button id="enroll-preview-cam-btn" class="btn btn-ghost">Preview Live Camera</button>
-              <button id="enroll-save-files-btn" class="btn btn-primary">Save Uploaded Samples</button>
-              <button id="enroll-save-cam-btn" class="btn btn-primary">Capture &amp; Save Live</button>
+      <!-- 5. ADVANCED SETTINGS (ADMIN-ONLY, OUT OF MAIN OPERATOR FLOW) -->
+      <section id="tab-settings" class="tab-panel admin-only" role="tabpanel" aria-label="Advanced Settings">
+        <div class="section-header">
+          <div class="inline-row">
+            <button type="button" id="settings-back-btn" class="btn btn-ghost btn-sm">← Back</button>
+            <div>
+              <h1>Advanced Settings</h1>
+              <p class="muted">Stream sources, inference tuning, privacy retention, and local operator accounts.</p>
             </div>
-            <div id="enroll-feedback" class="result-box"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <h2>Enrolled People</h2>
-              <button id="refresh-people-btn" class="btn btn-ghost">Refresh</button>
-            </div>
-            <div id="people-list" class="list-box"></div>
           </div>
         </div>
-      </section>
 
-      <!-- CAMERAS & SETTINGS (ADMIN) -->
-      <section id="tab-settings" class="tab-panel admin-only">
-        <div class="grid-2">
-          <div class="card">
-            <h2>LAN Camera Sources</h2>
-            <p class="muted">Only admin-configured private LAN endpoints are allowed (e.g. Honor X9D IP Webcam <code>http://192.168.x.x:8080/video</code> or <code>/shot.jpg</code>, or LAN RTSP).</p>
-            <form id="camera-form">
-              <label>Camera Name <input type="text" id="cam-name" placeholder="Entry Honor X9D" required /></label>
-              <label>LAN Stream URL <input type="text" id="cam-url" placeholder="http://192.168.1.50:8080/video" required /></label>
-              <label>Protocol
-                <select id="cam-protocol">
-                  <option value="http_mjpeg">HTTP MJPEG (IP Webcam / DroidCam)</option>
-                  <option value="http_snapshot">HTTP JPEG Snapshot (/shot.jpg)</option>
-                  <option value="rtsp">RTSP</option>
-                </select>
-              </label>
-              <button type="submit" class="btn btn-primary">Add Camera</button>
-            </form>
-            <div id="camera-list" class="list-box"></div>
-          </div>
-
-          <div class="card">
-            <h2>Inference, Thresholds &amp; Privacy</h2>
-            <form id="settings-form">
-              <label>Detector Backend
-                <select id="set-backend">
-                  <option value="cpu_onnx_fp32">CPU ONNX FP32 (Default, 4-thread)</option>
-                  <option value="mali_vulkan_fp16">Mali-G610 Vulkan FP16 (PanVK)</option>
-                  <option value="mali_vulkan_fp32">Mali-G610 Vulkan FP32 (PanVK)</option>
-                </select>
-              </label>
-              <div class="grid-2-tight">
-                <label>Detector Input Shape
-                  <select id="set-input-size">
-                    <option value="640x384">640×384 (Default, 16:9 Rectangular)</option>
-                    <option value="640x640">640×640 (Square)</option>
-                    <option value="480x288">480×288 (Fast Rectangular)</option>
-                  </select>
-                </label>
-                <label>Live ArcFace Refresh Cadence
-                  <select id="set-cadence">
-                    <option value="3">Every 3 frames (Default, stable tracks)</option>
-                    <option value="5">Every 5 frames (stable tracks)</option>
-                    <option value="1">Every frame (1)</option>
-                  </select>
-                </label>
+        <div class="settings-grid">
+          <section class="panel-card">
+            <div class="panel-head">
+              <h2>Saved Stream Sources</h2>
+              <span class="pill pill-subtle">LAN &amp; Localhost Only</span>
+            </div>
+            <p class="muted small-copy">Configure LAN IP cameras (e.g. Honor X9D IP Webcam <code>http://192.168.x.x:8080/video</code>) or local replay streams.</p>
+            <form id="camera-form" class="stack-sm">
+              <div class="field">
+                <label for="cam-name">Source Name</label>
+                <input type="text" id="cam-name" placeholder="Main Doorway" required />
               </div>
-              <label>Sensitivity &amp; Quality Preset
+              <div class="field">
+                <label for="cam-url">Stream URL</label>
+                <input type="text" id="cam-url" placeholder="http://192.168.1.50:8080/video" required />
+              </div>
+              <div class="inline-row">
+                <div class="field field-grow">
+                  <label for="cam-protocol">Protocol</label>
+                  <select id="cam-protocol">
+                    <option value="http_mjpeg">HTTP MJPEG (/video)</option>
+                    <option value="http_snapshot">HTTP JPEG Snapshot (/shot.jpg)</option>
+                    <option value="rtsp">RTSP</option>
+                  </select>
+                </div>
+                <button type="button" id="cam-test-draft-btn" class="btn btn-secondary">Test URL</button>
+                <button type="submit" class="btn btn-primary">Save Source</button>
+              </div>
+              <div id="camera-form-feedback" class="alert hidden" role="status"></div>
+            </form>
+            <div id="camera-list" class="stack-xs list-spacer"></div>
+          </section>
+
+          <section class="panel-card">
+            <div class="panel-head">
+              <h2>Inference, Thresholds &amp; Privacy</h2>
+              <span id="settings-backend-pill" class="pill pill-subtle">CPU FP32</span>
+            </div>
+            <form id="settings-form" class="stack-sm">
+              <div class="field">
+                <label for="set-preset">Operating Preset</label>
                 <select id="set-preset">
-                  <option value="standard">Standard (500M @ 0.45, gated CLAHE, bounded 2.5G retry — ~20 FPS)</option>
-                  <option value="quality">Quality Mode (SCRFD 2.5G @ 0.45, gated CLAHE — ~15 FPS)</option>
-                  <option value="high_sensitivity">High Sensitivity (500M @ 0.28 / conservative match 0.52)</option>
+                  <option value="standard">Standard (SCRFD-500M @ 0.45 · ~20 FPS default)</option>
+                  <option value="quality">Quality Mode (SCRFD-2.5G @ 0.45 · ~15 FPS)</option>
+                  <option value="high_sensitivity">High Sensitivity (500M @ 0.28 · match 0.52)</option>
                 </select>
-              </label>
-              <div class="grid-2-tight">
-                <label>Detection Threshold <input type="number" id="set-det-thresh" step="0.01" min="0.05" max="0.99" /></label>
-                <label>Identity Match Threshold <input type="number" id="set-match-thresh" step="0.01" min="0.05" max="0.99" /></label>
               </div>
-              <div class="grid-2-tight">
-                <label>Event Cooldown (s) <input type="number" id="set-cooldown" step="1" min="0" max="3600" /></label>
-                <label>Max Clip Duration (s) <input type="number" id="set-max-dur" step="5" min="5" max="600" /></label>
-              </div>
-              <label class="checkbox-row">
-                <input type="checkbox" id="set-store-snapshots" /> Store Event Snapshots (opt-in; metadata only by default)
-              </label>
-              <div class="grid-2-tight">
-                <label>Snapshot Retention (days) <input type="number" id="set-ret-days" min="0" max="365" /></label>
-                <label>Max Snapshots <input type="number" id="set-max-snaps" min="0" max="10000" /></label>
-              </div>
-              <button type="submit" class="btn btn-primary">Save Settings</button>
-              <div id="settings-feedback" class="muted"></div>
-            </form>
-
-            <hr />
-            <h3>User Accounts</h3>
-            <form id="user-form">
-              <div class="grid-2-tight">
-                <label>Username <input type="text" id="new-username" required /></label>
-                <label>Role
-                  <select id="new-role">
-                    <option value="operator">Operator</option>
-                    <option value="admin">Admin</option>
+              <div class="field-grid-2">
+                <div class="field">
+                  <label for="set-backend">Detector Backend</label>
+                  <select id="set-backend">
+                    <option value="cpu_onnx_fp32">CPU ONNX FP32 (Default)</option>
+                    <option value="mali_vulkan_fp16">Mali-G610 Vulkan FP16</option>
+                    <option value="mali_vulkan_fp32">Mali-G610 Vulkan FP32</option>
                   </select>
-                </label>
+                </div>
+                <div class="field">
+                  <label for="set-input-size">Input Shape</label>
+                  <select id="set-input-size">
+                    <option value="640x384">640×384 (16:9 Default)</option>
+                    <option value="640x640">640×640 (Square)</option>
+                    <option value="480x288">480×288 (Fast)</option>
+                  </select>
+                </div>
               </div>
-              <label>Password (min 8 chars) <input type="password" id="new-password" minlength="8" required /></label>
-              <button type="submit" class="btn btn-ghost">Create Account</button>
+              <div class="field-grid-3">
+                <div class="field">
+                  <label for="set-cadence">Live Cadence</label>
+                  <select id="set-cadence">
+                    <option value="3">Every 3 frames (Default)</option>
+                    <option value="5">Every 5 frames</option>
+                    <option value="1">Every frame</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="set-det-thresh">Detect Thresh</label>
+                  <input type="number" id="set-det-thresh" step="0.01" min="0.05" max="0.99" />
+                </div>
+                <div class="field">
+                  <label for="set-match-thresh">Match Thresh</label>
+                  <input type="number" id="set-match-thresh" step="0.01" min="0.05" max="0.99" />
+                </div>
+              </div>
+              <div class="field-grid-2">
+                <div class="field">
+                  <label for="set-cooldown">Event Cooldown (s)</label>
+                  <input type="number" id="set-cooldown" step="1" min="0" max="3600" />
+                </div>
+                <div class="field">
+                  <label for="set-max-dur">Max Clip Duration (s)</label>
+                  <input type="number" id="set-max-dur" step="5" min="5" max="600" />
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
+              <label class="toggle-row" for="set-store-snapshots">
+                <input type="checkbox" id="set-store-snapshots" />
+                <span>
+                  <strong>Store event snapshots (opt-in)</strong>
+                  <small class="muted">Off by default — only event metadata is stored unless enabled.</small>
+                </span>
+              </label>
+              <div class="field-grid-2">
+                <div class="field">
+                  <label for="set-ret-days">Snapshot Retention (days)</label>
+                  <input type="number" id="set-ret-days" min="0" max="365" />
+                </div>
+                <div class="field">
+                  <label for="set-max-snaps">Max Stored Snapshots</label>
+                  <input type="number" id="set-max-snaps" min="0" max="10000" />
+                </div>
+              </div>
+              <div class="inline-row">
+                <button type="submit" id="save-settings-btn" class="btn btn-primary">Save Settings</button>
+                <span id="settings-feedback" class="muted small-copy" role="status"></span>
+              </div>
             </form>
-            <div id="users-list" class="list-box"></div>
-          </div>
+          </section>
+
+          <section class="panel-card">
+            <div class="panel-head">
+              <h2>Local User Accounts</h2>
+            </div>
+            <form id="user-form" class="stack-sm">
+              <div class="field-grid-2">
+                <div class="field">
+                  <label for="new-username">Username</label>
+                  <input type="text" id="new-username" required minlength="2" placeholder="operator2" />
+                </div>
+                <div class="field">
+                  <label for="new-role">Role</label>
+                  <select id="new-role">
+                    <option value="operator">Operator (Monitor &amp; Review)</option>
+                    <option value="admin">Admin (Full Access)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="new-password">Password (min 8 characters)</label>
+                <input type="password" id="new-password" minlength="8" required />
+              </div>
+              <button type="submit" class="btn btn-secondary">Create Account</button>
+            </form>
+            <div id="users-list" class="stack-xs list-spacer"></div>
+          </section>
         </div>
       </section>
     </main>
   </div>
+
+  <!-- GUIDED REGISTER PERSON / ADD SAMPLES MODAL -->
+  <div id="register-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="register-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <div>
+          <span id="register-step-label" class="eyebrow">Step 1 of 2 · Identity</span>
+          <h2 id="register-modal-title">Register Person</h2>
+        </div>
+        <button type="button" class="btn btn-icon modal-close" data-close-modal="register-modal" aria-label="Close dialog">✕</button>
+      </div>
+
+      <!-- Step 1: Name & Notes -->
+      <div id="reg-step-1" class="modal-body stack-md">
+        <p class="muted">Enter the person's display name. Next, you'll add one or more clear face samples from photos or a camera.</p>
+        <div class="field">
+          <label for="reg-name">Full Name</label>
+          <input type="text" id="reg-name" required maxlength="120" placeholder="e.g. Maya Patel" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="reg-notes">Notes (optional)</label>
+          <input type="text" id="reg-notes" maxlength="500" placeholder="e.g. Engineering · Front desk" autocomplete="off" />
+        </div>
+        <div id="reg-step1-error" class="alert alert-danger hidden" role="alert"></div>
+      </div>
+
+      <!-- Step 2: Capture / Upload Samples + Preview + Rejection Feedback -->
+      <div id="reg-step-2" class="modal-body stack-md hidden">
+        <div class="progress-card">
+          <div class="progress-head">
+            <strong id="reg-progress-text">0 of 3 recommended samples ready</strong>
+            <span id="reg-progress-pill" class="pill pill-subtle">Add at least 1 valid sample</span>
+          </div>
+          <div class="progress-track" aria-hidden="true">
+            <div id="reg-progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="capture-methods">
+          <label for="reg-file-input" class="dropzone dropzone-compact" id="reg-dropzone">
+            <input type="file" id="reg-file-input" accept="image/*" multiple class="sr-only" />
+            <span class="dropzone-title">Upload Photos</span>
+            <span class="dropzone-hint">Drop images or click to select (1 face per photo)</span>
+          </label>
+
+          <div class="capture-cam-actions">
+            <button type="button" id="reg-capture-live-btn" class="btn btn-secondary btn-block">
+              Capture from Live Stream
+            </button>
+            <button type="button" id="reg-browser-cam-btn" class="btn btn-ghost btn-block">
+              Use Browser Camera
+            </button>
+          </div>
+        </div>
+
+        <!-- Optional browser webcam viewfinder -->
+        <div id="reg-webcam-box" class="webcam-box hidden">
+          <video id="reg-webcam-video" autoplay playsinline muted></video>
+          <div class="inline-row">
+            <button type="button" id="reg-webcam-snap-btn" class="btn btn-primary btn-sm">Capture Face</button>
+            <button type="button" id="reg-webcam-close-btn" class="btn btn-ghost btn-sm">Close Camera</button>
+          </div>
+        </div>
+
+        <div id="reg-step2-error" class="alert alert-danger hidden" role="alert"></div>
+
+        <div>
+          <div class="panel-head">
+            <h3>Checked Samples</h3>
+            <span id="reg-checked-summary" class="muted small-copy"></span>
+          </div>
+          <div id="reg-samples-list" class="sample-tray">
+            <p class="empty-inline">Upload photos or capture a frame to preview detected faces here.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" id="reg-back-btn" class="btn btn-ghost hidden">← Back</button>
+        <div class="modal-foot-right">
+          <button type="button" class="btn btn-ghost" data-close-modal="register-modal">Cancel</button>
+          <button type="button" id="reg-next-btn" class="btn btn-primary">Continue →</button>
+          <button type="button" id="reg-save-btn" class="btn btn-primary hidden" disabled>Save &amp; Activate</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PERSON DETAILS / MANAGE MODAL -->
+  <div id="person-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="person-detail-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="person-detail-title">Manage Person</h2>
+        <button type="button" class="btn btn-icon modal-close" data-close-modal="person-detail-modal" aria-label="Close dialog">✕</button>
+      </div>
+      <div class="modal-body stack-md">
+        <form id="person-edit-form" class="stack-sm">
+          <input type="hidden" id="edit-person-id" />
+          <div class="field">
+            <label for="edit-person-name">Full Name</label>
+            <input type="text" id="edit-person-name" required maxlength="120" />
+          </div>
+          <div class="field">
+            <label for="edit-person-notes">Notes</label>
+            <input type="text" id="edit-person-notes" maxlength="500" />
+          </div>
+          <div id="edit-person-error" class="alert alert-danger hidden" role="alert"></div>
+          <div class="inline-row">
+            <button type="submit" class="btn btn-primary btn-sm">Update Details</button>
+            <button type="button" id="detail-add-samples-btn" class="btn btn-secondary btn-sm">+ Add More Samples</button>
+          </div>
+        </form>
+        <div class="divider"></div>
+        <div>
+          <h3 class="subhead">Saved Face Samples</h3>
+          <div id="detail-samples-grid" class="saved-samples-grid"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="detail-delete-person-btn" class="btn btn-danger-outline btn-sm">Delete Person</button>
+        <button type="button" class="btn btn-ghost" data-close-modal="person-detail-modal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- QUICK ADD SOURCE MODAL (FROM LIVE MONITOR) -->
+  <div id="add-source-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="add-source-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h2 id="add-source-title">Add Stream Source</h2>
+        <button type="button" class="btn btn-icon modal-close" data-close-modal="add-source-modal" aria-label="Close dialog">✕</button>
+      </div>
+      <form id="quick-source-form" class="modal-body stack-sm">
+        <div class="field">
+          <label for="qs-name">Source Name</label>
+          <input type="text" id="qs-name" required placeholder="Doorway Replay" />
+        </div>
+        <div class="field">
+          <label for="qs-url">LAN / Localhost URL</label>
+          <input type="text" id="qs-url" required placeholder="http://127.0.0.1:9000/video" />
+        </div>
+        <div class="field">
+          <label for="qs-protocol">Protocol</label>
+          <select id="qs-protocol">
+            <option value="http_mjpeg">HTTP MJPEG (/video)</option>
+            <option value="http_snapshot">HTTP JPEG Snapshot (/shot.jpg)</option>
+            <option value="rtsp">RTSP</option>
+          </select>
+        </div>
+        <div id="qs-feedback" class="alert hidden" role="status"></div>
+        <div class="modal-foot modal-foot-inline">
+          <button type="button" id="qs-test-btn" class="btn btn-secondary btn-sm">Test Connection</button>
+          <div class="modal-foot-right">
+            <button type="button" class="btn btn-ghost btn-sm" data-close-modal="add-source-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save Source</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CONFIRM DELETE MODAL -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h2 id="confirm-modal-title">Confirm Action</h2>
+        <button type="button" class="btn btn-icon modal-close" data-close-modal="confirm-modal" aria-label="Close dialog">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-modal-message" class="muted"></p>
+      </div>
+      <div class="modal-foot">
+        <div class="modal-foot-right">
+          <button type="button" class="btn btn-ghost" data-close-modal="confirm-modal">Cancel</button>
+          <button type="button" id="confirm-modal-ok" class="btn btn-danger">Confirm</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIGHTBOX / SNAPSHOT PREVIEW MODAL -->
+  <div id="image-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="image-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h2 id="image-modal-title">Preview</h2>
+        <button type="button" class="btn btn-icon modal-close" data-close-modal="image-modal" aria-label="Close preview">✕</button>
+      </div>
+      <div class="modal-body lightbox-body">
+        <img id="image-modal-img" alt="Annotated preview" />
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST STACK -->
+  <div id="toast-container" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>
