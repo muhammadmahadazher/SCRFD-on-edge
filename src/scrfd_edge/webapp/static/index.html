@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SCRFD-on-Edge · Operator Console</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -37,11 +38,19 @@
         </div>
         <div class="field">
           <label for="login-password">Password</label>
-          <input type="password" id="login-password" name="password" required autocomplete="current-password" placeholder="Enter password" />
+          <div class="input-with-action">
+            <input type="password" id="login-password" name="password" required autocomplete="current-password" placeholder="Enter password" />
+            <button type="button" id="toggle-login-pw" class="input-action-btn" aria-label="Show password" title="Show or hide password">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" />
+              </svg>
+            </button>
+          </div>
         </div>
         <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
         <button type="submit" id="login-submit-btn" class="btn btn-primary btn-block">Sign In</button>
       </form>
+      <p class="login-foot muted small-copy">Local-first edge inference · Orange Pi 5 Pro · HTTPS</p>
     </section>
   </main>
 
@@ -67,15 +76,27 @@
 
       <nav class="primary-nav" role="tablist" aria-label="Primary sections">
         <button type="button" class="nav-tab active" role="tab" aria-selected="true" aria-controls="tab-live" data-tab="live">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="14" rx="2" /><path d="M8 20h8" /><path d="M12 18v2" />
+          </svg>
           Live Monitor
         </button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-people" data-tab="people">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
           People <span id="nav-people-count" class="nav-count">0</span>
         </button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-media" data-tab="media">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" />
+          </svg>
           Photos &amp; Clips
         </button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="tab-events" data-tab="events">
+          <svg class="nav-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" />
+          </svg>
           Event History
         </button>
       </nav>
@@ -92,6 +113,9 @@
       </div>
     </header>
 
+    <div id="server-offline-banner" class="global-banner alert alert-danger hidden" role="alert">
+      Connection to local SCRFD server lost — retrying automatically…
+    </div>
     <div id="fallback-banner" class="global-banner alert alert-warn hidden" role="status"></div>
 
     <main class="workspace">
@@ -101,12 +125,14 @@
           <div class="source-controls">
             <label for="live-source-select" class="sr-only">Saved stream source</label>
             <select id="live-source-select" class="select-source" aria-label="Saved stream source"></select>
-            <button type="button" id="quick-add-source-btn" class="btn btn-ghost btn-sm admin-only" title="Add stream source">+ Source</button>
+            <button type="button" id="edit-source-btn" class="btn btn-ghost btn-sm admin-only" title="Edit selected camera URL or IP" disabled>Edit URL</button>
+            <button type="button" id="quick-add-source-btn" class="btn btn-secondary admin-only" title="Add or connect a phone/LAN camera">Connect Camera</button>
           </div>
           <div class="action-controls">
-            <button type="button" id="test-source-btn" class="btn btn-secondary">Test Connection</button>
-            <button type="button" id="start-stream-btn" class="btn btn-primary admin-only">Start</button>
+            <button type="button" id="test-source-btn" class="btn btn-ghost">Test Connection</button>
+            <button type="button" id="start-stream-btn" class="btn btn-primary admin-only">Start Feed</button>
             <button type="button" id="stop-stream-btn" class="btn btn-danger-outline admin-only" disabled>Stop</button>
+            <button type="button" id="live-register-person-btn" class="btn btn-secondary admin-only">+ Register Person</button>
           </div>
         </div>
 
@@ -115,7 +141,7 @@
         <div class="monitor-grid">
           <!-- Primary Video Canvas -->
           <div class="video-panel">
-            <div class="video-stage">
+            <div class="video-stage" id="live-video-stage">
               <img id="live-stream-img" alt="Live camera annotated feed" class="hidden" />
 
               <div id="live-overlay-badge" class="video-hud-badge status-idle">
@@ -123,12 +149,25 @@
                 <span id="live-overlay-badge-text">Stopped</span>
               </div>
 
+              <button type="button" id="fullscreen-stream-btn" class="video-hud-btn hidden" title="Toggle fullscreen video" aria-label="Toggle fullscreen video">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M8 3H5a2 2 0 0 0-2 2v3" /><path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+                  <path d="M3 16v3a2 2 0 0 0 2 2h3" /><path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+                </svg>
+              </button>
+
               <!-- Reconnect overlay -->
               <div id="reconnect-overlay" class="reconnect-overlay hidden" role="status" aria-live="polite">
-                <span class="spinner spinner-amber" aria-hidden="true"></span>
-                <div class="reconnect-copy">
-                  <strong id="reconnect-title">Connection interrupted — reconnecting…</strong>
-                  <span id="reconnect-detail" class="muted"></span>
+                <div class="reconnect-head">
+                  <span class="spinner spinner-amber" aria-hidden="true"></span>
+                  <div class="reconnect-copy">
+                    <strong id="reconnect-title">Connection interrupted — reconnecting…</strong>
+                    <span id="reconnect-detail" class="muted"></span>
+                  </div>
+                </div>
+                <div class="reconnect-actions admin-only">
+                  <button type="button" id="reconnect-edit-btn" class="btn btn-secondary btn-sm">Edit Camera URL</button>
+                  <button type="button" id="reconnect-stop-btn" class="btn btn-danger-outline btn-sm">Stop Feed</button>
                 </div>
               </div>
 
@@ -319,6 +358,7 @@
               <option value="dismissed">Dismissed</option>
             </select>
             <button type="button" id="apply-filters-btn" class="btn btn-primary btn-sm">Apply</button>
+            <button type="button" id="clear-filters-btn" class="btn btn-ghost btn-sm">Reset</button>
           </div>
 
           <div class="table-wrap">
@@ -512,6 +552,11 @@
         </div>
         <button type="button" class="btn btn-icon modal-close" data-close-modal="register-modal" aria-label="Close dialog">✕</button>
       </div>
+      <div id="reg-stepper" class="wizard-stepper" aria-hidden="true">
+        <div id="reg-step-ind-1" class="wizard-step active"><span class="wizard-step-num">1</span> Identity</div>
+        <div class="wizard-step-line"></div>
+        <div id="reg-step-ind-2" class="wizard-step"><span class="wizard-step-num">2</span> Face Samples</div>
+      </div>
 
       <!-- Step 1: Name & Notes -->
       <div id="reg-step-1" class="modal-body stack-md">
@@ -543,7 +588,7 @@
           <label for="reg-file-input" class="dropzone dropzone-compact" id="reg-dropzone">
             <input type="file" id="reg-file-input" accept="image/*" multiple class="sr-only" />
             <span class="dropzone-title">Upload Photos</span>
-            <span class="dropzone-hint">Drop images or click to select (1 face per photo)</span>
+            <span class="dropzone-hint">Drop images or click to browse (multi-face picker supported)</span>
           </label>
 
           <div class="capture-cam-actions">
@@ -566,6 +611,17 @@
         </div>
 
         <div id="reg-step2-error" class="alert alert-danger hidden" role="alert"></div>
+
+        <!-- Explicit multi-face picker when >1 face appears in a live frame or photo -->
+        <div id="reg-picker-box" class="face-picker-card hidden" role="region" aria-label="Select face to enroll">
+          <div class="panel-head">
+            <strong id="reg-picker-title">Multiple faces detected — select the right face</strong>
+            <button type="button" id="reg-picker-cancel-btn" class="btn btn-ghost btn-sm">Dismiss</button>
+          </div>
+          <p id="reg-picker-hint" class="muted small-copy">Click the face that belongs to this person, or dismiss and capture a single-face frame.</p>
+          <img id="reg-picker-preview" class="face-picker-preview" alt="Numbered detected faces preview" />
+          <div id="reg-picker-grid" class="face-picker-grid"></div>
+        </div>
 
         <div>
           <div class="panel-head">
@@ -626,21 +682,23 @@
     </div>
   </div>
 
-  <!-- QUICK ADD SOURCE MODAL (FROM LIVE MONITOR) -->
+  <!-- QUICK ADD / EDIT SOURCE MODAL (FROM LIVE MONITOR) -->
   <div id="add-source-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="add-source-title">
     <div class="modal-card modal-sm">
       <div class="modal-head">
-        <h2 id="add-source-title">Add Stream Source</h2>
+        <h2 id="add-source-title">Connect Camera</h2>
         <button type="button" class="btn btn-icon modal-close" data-close-modal="add-source-modal" aria-label="Close dialog">✕</button>
       </div>
       <form id="quick-source-form" class="modal-body stack-sm">
+        <input type="hidden" id="qs-camera-id" value="" />
         <div class="field">
           <label for="qs-name">Source Name</label>
-          <input type="text" id="qs-name" required placeholder="Doorway Replay" />
+          <input type="text" id="qs-name" required placeholder="Honor X9D DroidCam" />
         </div>
         <div class="field">
           <label for="qs-url">LAN / Localhost URL</label>
-          <input type="text" id="qs-url" required placeholder="http://127.0.0.1:9000/video" />
+          <input type="text" id="qs-url" required placeholder="http://192.168.1.50:4747/video" />
+          <span class="muted small-copy">DroidCam default: <code>http://&lt;phone-ip&gt;:4747/video</code></span>
         </div>
         <div class="field">
           <label for="qs-protocol">Protocol</label>
@@ -655,7 +713,7 @@
           <button type="button" id="qs-test-btn" class="btn btn-secondary btn-sm">Test Connection</button>
           <div class="modal-foot-right">
             <button type="button" class="btn btn-ghost btn-sm" data-close-modal="add-source-modal">Cancel</button>
-            <button type="submit" class="btn btn-primary btn-sm">Save Source</button>
+            <button type="submit" id="qs-submit-btn" class="btn btn-primary btn-sm">Save Source</button>
           </div>
         </div>
       </form>

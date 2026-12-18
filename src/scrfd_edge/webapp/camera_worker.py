@@ -333,6 +333,25 @@ class LiveCameraWorker:
             self.db.set_active_camera_flag(None)
             return self.status()
 
+    @staticmethod
+    def _format_camera_error(exc: Exception) -> str:
+        err_txt = str(exc)
+        low = err_txt.lower()
+        if "refused" in low:
+            return (
+                "Camera unavailable (connection refused). Open DroidCam or IP Webcam on the phone "
+                "and verify the IP/port on the same Wi-Fi network."
+            )
+        if "no route" in low or "unreachable" in low or "name or service" in low:
+            return (
+                "Camera host unreachable. Check that the phone IP hasn't changed and both devices share the same LAN."
+            )
+        if "timed out" in low or "timeout" in low:
+            return (
+                "Camera connection timed out. Keep the phone awake, confirm DroidCam is streaming, and verify the IP."
+            )
+        return f"Stream error: {err_txt}"
+
     def test_connection(self, url: str, protocol: str = "rtsp", *, timeout_s: float = 3.5) -> dict[str, Any]:
         """Probe a camera URL by reading a single decodable frame without disrupting any active stream."""
         t0 = time.perf_counter()
@@ -362,7 +381,7 @@ class LiveCameraWorker:
                 result["detail"] = f"Stream reachable ({w}x{h}, {elapsed_ms:.0f} ms)."
             except Exception as exc:
                 result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-                result["detail"] = f"Connection failed: {exc}"
+                result["detail"] = self._format_camera_error(exc)
             finally:
                 if reader is not None:
                     try:
@@ -375,7 +394,10 @@ class LiveCameraWorker:
         probe_thread.join(timeout=max(0.5, float(timeout_s)))
         if probe_thread.is_alive():
             result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-            result["detail"] = f"Timed out after {timeout_s:.1f}s waiting for a frame."
+            result["detail"] = (
+                f"Timed out after {timeout_s:.1f}s waiting for a frame. "
+                "Keep the phone screen awake, verify DroidCam is streaming, and check the IP/port."
+            )
         return result
 
     def _enqueue_latest(self, frame: np.ndarray) -> None:
@@ -429,7 +451,7 @@ class LiveCameraWorker:
                 with self._lock:
                     self._status = "reconnecting"
                     self._reconnect_count += 1
-                    self._last_error = str(exc)
+                    self._last_error = self._format_camera_error(exc)
                     self._connected_since = None
                     if self._reconnecting_since is None:
                         self._reconnecting_since = _utc_now_iso()

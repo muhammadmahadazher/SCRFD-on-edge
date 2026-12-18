@@ -55,6 +55,7 @@ snapshots/
 *.jpg
 *.jpeg
 *.png
+!docs/assets/*.png
 *.mp4
 *.mkv
 .env

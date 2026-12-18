@@ -233,3 +233,119 @@ def test_clip_keyframe_previews_and_event_search(tmp_path: Path) -> None:
         s_resp = client.get("/api/events?search=entry_test")
         assert s_resp.status_code == 200
         assert len(s_resp.json()["events"]) >= 2
+
+
+def _make_two_face_split_jpeg() -> bytes:
+    """Create a synthetic 640x640 JPEG with pixel(0,0) R=150 (2 faces) and distinct left/right face colors."""
+    import cv2
+
+    bgr = np.zeros((640, 640, 3), dtype=np.uint8)
+    bgr[:, :320, 2] = 50   # Left face -> Alice embedding (mean_r < 80)
+    bgr[:, 320:, 2] = 100  # Right face -> Bob embedding (80 <= mean_r < 140)
+    # Trigger SyntheticDetector's 2-face mode at top-left pixel (keep small patch so JPEG preserves it)
+    bgr[:16, :16, 2] = 150
+    ok, enc = cv2.imencode(".png", bgr)
+    assert ok
+    return enc.tobytes()
+
+
+def test_multi_face_picker_enrollment_and_favicon_and_camera_hints(tmp_path: Path) -> None:
+    """Verify allow_multi_select returns numbered candidates, enrolls separate people cleanly, and serves favicon + actionable camera errors."""
+    def capture_factory(url: str, proto: str):
+        raise RuntimeError("Connection refused while opening DroidCam")
+
+    app = _build_test_app(tmp_path, capture_factory=capture_factory)
+    two_face_png = _make_two_face_split_jpeg()
+
+    with TestClient(app) as client:
+        # Favicon & dark palette markers
+        fav = client.get("/favicon.ico")
+        assert fav.status_code == 200
+        assert "svg" in fav.headers["content-type"]
+        css = client.get("/static/styles.css").text
+        assert "#0b1220" in css.lower()
+        assert "#152238" in css.lower()
+        assert "#e6edf7" in css.lower()
+        assert "#5aa7ff" in css.lower()
+
+        csrf = _login(client, "admin", "AdminPass123!")
+        h = {"X-CSRF-Token": csrf}
+
+        # Actionable camera error message
+        probe = client.post(
+            "/api/cameras/test-url",
+            json={"url": "http://192.168.1.55:4747/video", "protocol": "http_mjpeg"},
+            headers=h,
+        )
+        assert probe.status_code == 200
+        assert probe.json()["reachable"] is False
+        assert "DroidCam" in probe.json()["detail"] or "port" in probe.json()["detail"].lower()
+
+        # Verify camera PATCH (Edit URL) preserves LAN validation and updates cleanly
+        created_cam = client.post(
+            "/api/cameras",
+            json={"name": "Phone Cam", "url": "http://192.168.1.55:4747/video", "protocol": "http_mjpeg"},
+            headers=h,
+        ).json()["camera"]
+        upd = client.patch(
+            f"/api/cameras/{created_cam['id']}",
+            json={"name": "Honor X9D", "url": "http://10.162.81.243:4747/video", "protocol": "http_mjpeg"},
+            headers=h,
+        )
+        assert upd.status_code == 200
+        assert upd.json()["camera"]["name"] == "Honor X9D"
+        assert "10.162.81.243" in upd.json()["camera"]["url"]
+
+        # Default preview (allow_multi_select=False) still rejects multi-face images cleanly
+        strict_resp = client.post(
+            "/api/enroll/preview",
+            files={"file": ("two.png", two_face_png, "image/png")},
+            headers=h,
+        )
+        assert strict_resp.status_code == 422
+        assert "Multiple faces" in strict_resp.json()["detail"]
+
+        # Guided multi-face picker (allow_multi_select=True) returns both left-to-right candidates
+        pick_resp = client.post(
+            "/api/enroll/preview",
+            files={"file": ("two.png", two_face_png, "image/png")},
+            data={"allow_multi_select": "true"},
+            headers=h,
+        )
+        assert pick_resp.status_code == 200
+        body = pick_resp.json()
+        assert body["selection_required"] is True
+        assert body["face_count"] == 2
+        assert len(body["candidates"]) == 2
+        c1, c2 = body["candidates"][0], body["candidates"][1]
+        assert c1["index"] == 1 and c2["index"] == 2
+        assert c1["bbox"][0] < c2["bbox"][0]
+        assert c1["sample_token"] != c2["sample_token"]
+        assert c1["aligned_crop_jpeg"].startswith("data:image/jpeg;base64,")
+
+        # Enroll Candidate #1 as Alice and Candidate #2 as Bob from the same multi-face capture
+        alice_id = client.post("/api/people", json={"name": "Alice"}, headers=h).json()["person"]["id"]
+        bob_id = client.post("/api/people", json={"name": "Bob"}, headers=h).json()["person"]["id"]
+        r_a = client.post(f"/api/people/{alice_id}/samples", data={"sample_tokens": [c1["sample_token"]]}, headers=h)
+        r_b = client.post(f"/api/people/{bob_id}/samples", data={"sample_tokens": [c2["sample_token"]]}, headers=h)
+        assert r_a.status_code == 201 and r_b.status_code == 201
+        assert r_b.json()["gallery_embeddings"] == 2
+
+        # Analyzing the same 2-face photo now identifies BOTH Alice and Bob separately!
+        an = client.post("/api/analyze/photo", files={"file": ("two.png", two_face_png, "image/png")}, headers=h)
+        assert an.status_code == 200
+        labels = [f["label"] for f in an.json()["faces"]]
+        assert set(labels) == {"Alice", "Bob"}
+
+
+def test_desktop_launcher_scripts_syntax() -> None:
+    """Ensure the Orange Pi desktop launcher scripts are present and valid bash."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel in ("scripts/start_scrfd.sh", "scripts/install_desktop_launcher.sh"):
+        script = repo_root / rel
+        assert script.is_file(), f"Missing launcher script: {rel}"
+        res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+
