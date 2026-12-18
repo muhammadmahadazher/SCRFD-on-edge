@@ -60,7 +60,7 @@ PYTHONPATH=src .venv-app/bin/python scripts/run_webapp.py bootstrap-admin \
 bash scripts/install_desktop_launcher.sh
 ```
 
-> **One-time GNOME desktop step:** On Armbian / Ubuntu GNOME, the first time you see **Start SCRFD** on the desktop, right-click the icon and select **Allow Launching** (or run `gio set "$HOME/Desktop/Start SCRFD.desktop" metadata::trusted true` from a desktop terminal).
+> **One-time GNOME desktop note:** `install_desktop_launcher.sh` automatically enables GNOME's **Desktop Icons NG (`ding@rastersoft.com`)** extension (when installed) and marks `Start SCRFD.desktop` as trusted so the icon appears directly on your desktop wallpaper and in the Applications menu. Launch by **double-clicking the `Start SCRFD` icon on the desktop wallpaper** (or searching **Start SCRFD** in GNOME Activities)—do not double-click `.desktop` files inside the GNOME Files (Nautilus) folder window, as modern Nautilus blocks executing `.desktop` files from folder views. If GNOME still asks once, right-click **Start SCRFD** on the desktop and choose **Allow Launching**.
 
 ### What Double-Clicking **Start SCRFD** Does
 1. Checks if the local HTTPS server (`https://127.0.0.1:8443`) is already running — **a second double-click reuses the running server** without restarting or losing active streams.
@@ -106,17 +106,17 @@ One-person, multi-person, and physical phone tests are reported separately. All 
 
 | Check | Result | Details |
 | --- | --- | --- |
-| **Desktop (`1440×900`) & Phone (`390×844`) UI** | **PASS** | `#0B1220` / `#152238` / `#E6EDF7` / `#5AA7FF` dark palette, `390/390 px` mobile zero horizontal overflow, **`0`** console errors, **`0`** HTTP `>=400` responses |
-| **Live Multi-Face Enrollment & `+ Samples`** | **PASS** | Enrolled 2 people via Live Multi-Face Picker + added extra sample while stream stayed active (0 restarts; instant FAISS hot-reload) |
-| **Automatic Stream Reconnect** | **PASS** | Stream drop triggered amber `Reconnecting` state and recovered automatically to `Connected` (`reconnect_count=2`) |
-| **Launcher Reuse & Restart Persistence** | **PASS** | `scripts/start_scrfd.sh` started server (`pid=11649`), 2nd launch reused exact same PID, and all people, sample crops, FAISS embeddings, and saved cameras persisted across restart |
+| **Desktop (`1440×900`) & Phone (`390×844`) UI** | **PASS** | `#0B1220` / `#152238` / `#E6EDF7` / `#5AA7FF` dark console, fullscreen video toggle, left-accented track cards with confidence bars, `390/390 px` mobile zero horizontal overflow, **`0`** console errors, **`0`** HTTP `>=400` responses |
+| **Live Multi-Face Enrollment & `+ Samples`** | **PASS** | Enrolled 2 people via Live Multi-Face Picker + added extra sample while stream stayed active (0 restarts; instant FAISS hot-reload); one-click `Register` on Unknown tracks auto-captures live frame |
+| **Automatic Reconnect & Inline `Edit Camera URL`** | **PASS** | Stream drop triggered amber `Reconnecting` overlay with friendly DroidCam hints + inline `Edit Camera URL` / `Stop Feed` buttons; `Save & Reconnect` recovered automatically to `Connected` |
+| **Physical Desktop Double-Click `"Start SCRFD"`** | **PASS** | Verified on Orange Pi GNOME desktop (`ding@rastersoft.com`): 1st double-click started HTTPS server (`pid=17726`, ~1s) & opened Chromium; 2nd double-click reused exact running server; all people, samples, FAISS embeddings, and saved DroidCam persisted across restart |
 
 ### 3. Physical Honor X9D DroidCam Live Acceptance
 
-| Physical Phone Run (`1280×720` DroidCam → Pi HTTPS Console) | Duration | Displayed FPS (Worker / Effective) | Dropped Frames | Latency (Med / p95) | Time to First Correct Label | Wrong Names / Errors |
+| Physical Phone Run (`1280×720` DroidCam → Pi HTTPS Console) | Duration / Frames | Displayed FPS (Worker / Effective) | Dropped Frames | Latency (Med / p95) | Time to First Correct Label | Wrong Names / Notes |
 | --- | ---: | ---: | ---: | ---: | --- | --- |
-| **PR #9 Sequential Volunteers Baseline (`f094a9a`, merged at `766f91f`)** | `60.0 s` | **`19.40`** / `19.25` | `50 / 1,206` (`4.15%`) | `32.4 / 69.1 ms` | **`0.149 s`** clean re-entry overlay (`0.934 s` DOM) | **`0`** wrong names, **`0`** preview errors |
-| **Release Multi-Person Physical Acceptance + Desktop Double-Click** | *Pending* | *Pending physical volunteers & desktop double-click check before merge* | — | — | — | — |
+| **PR #9 Sequential Volunteers Baseline (`f094a9a`, merged at `766f91f`)** | `60.0 s` (`1,206` f) | **`19.40`** / `19.25` | `50 / 1,206` (`4.15%`) | `32.4 / 69.1 ms` | **`0.149 s`** clean re-entry overlay (`0.934 s` DOM) | **`0`** wrong names, **`0`** preview errors |
+| **Release Live Acceptance (`Start SCRFD` + Honor X9D 720p, `6T det / 4T emb`)** | `4,854` cap / `3,911` disp | **`19.60`** *(steady 1-person)*<br/>**`17.21`** *(mixed 24.2 FPS session)* | `28 / 676` *(steady)*<br/>`943 / 4,854` *(full session)* | `29.2 / 89.5 ms` *(steady)*<br/>`40.5 / 118.9 ms` *(mixed)* | **`0.076 s` – `0.204 s`** (`Volunteer_1`)<br/>**`0.093 s`** live-enrolled (`Maya`) | **`0`** wrong names; unenrolled held `Unknown`; live enrollment + `5` reconnects + restart persistence verified |
 
 ---
 

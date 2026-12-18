@@ -281,6 +281,21 @@ def test_multi_face_picker_enrollment_and_favicon_and_camera_hints(tmp_path: Pat
         assert probe.json()["reachable"] is False
         assert "DroidCam" in probe.json()["detail"] or "port" in probe.json()["detail"].lower()
 
+        # Verify camera PATCH (Edit URL) preserves LAN validation and updates cleanly
+        created_cam = client.post(
+            "/api/cameras",
+            json={"name": "Phone Cam", "url": "http://192.168.1.55:4747/video", "protocol": "http_mjpeg"},
+            headers=h,
+        ).json()["camera"]
+        upd = client.patch(
+            f"/api/cameras/{created_cam['id']}",
+            json={"name": "Honor X9D", "url": "http://10.162.81.243:4747/video", "protocol": "http_mjpeg"},
+            headers=h,
+        )
+        assert upd.status_code == 200
+        assert upd.json()["camera"]["name"] == "Honor X9D"
+        assert "10.162.81.243" in upd.json()["camera"]["url"]
+
         # Default preview (allow_multi_select=False) still rejects multi-face images cleanly
         strict_resp = client.post(
             "/api/enroll/preview",

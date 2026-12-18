@@ -39,13 +39,30 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
   echo "Validated desktop entry: $DESKTOP_FILE"
 fi
 
+# Auto-detect active user DBus session (works over SSH as well as local desktop terminals)
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && [[ -S "/run/user/$(id -u)/bus" ]]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+fi
+
+# Enable GNOME Desktop Icons NG (DING) if installed so icons render and launch directly on the desktop
+if command -v gnome-extensions >/dev/null 2>&1 && [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+  if gnome-extensions list 2>/dev/null | grep -qx 'ding@rastersoft.com'; then
+    gnome-extensions enable ding@rastersoft.com 2>/dev/null || true
+  fi
+fi
+
 # Mark trusted for GNOME Desktop Icons NG when a DBus desktop session is active
 if command -v gio >/dev/null 2>&1 && [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
   gio set "$DESKTOP_FILE" metadata::trusted true 2>/dev/null || true
+fi
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$APPS_DIR" 2>/dev/null || true
 fi
 
 echo "Installed desktop launcher:"
 echo "  Desktop shortcut: $DESKTOP_FILE"
 echo "  Applications menu: $APP_FILE"
 echo ""
-echo "One-time GNOME note: if double-clicking asks for permission, right-click 'Start SCRFD' on the desktop and choose 'Allow Launching'."
+echo "Launch from the desktop wallpaper icon 'Start SCRFD' (or search 'Start SCRFD' in the Applications menu)."
+echo "Note: GNOME Files (Nautilus) does not execute .desktop files when opened inside a folder window — launch from the desktop icon or Applications menu."

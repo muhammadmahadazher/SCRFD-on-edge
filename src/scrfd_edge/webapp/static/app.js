@@ -20,12 +20,20 @@ const state = {
     personId: null,
     name: "",
     notes: "",
+    autoCaptureLive: false,
     samples: [], // { id, label, status: "checking"|"valid"|"rejected", token, crop, detScore, sizePx, reason }
+    pendingPicker: null,
+    pickerQueue: [],
     webcamStream: null,
   },
 };
 
 /* ---------- Utilities ---------- */
+
+function setServerOfflineBanner(offline) {
+  const el = document.getElementById("server-offline-banner");
+  if (el) el.classList.toggle("hidden", !offline);
+}
 
 async function api(url, opts = {}) {
   const headers = new Headers(opts.headers || {});
@@ -33,7 +41,14 @@ async function api(url, opts = {}) {
   if (!["GET", "HEAD", "OPTIONS"].includes(method) && state.csrfToken) {
     headers.set("X-CSRF-Token", state.csrfToken);
   }
-  const resp = await fetch(url, { ...opts, headers, credentials: "same-origin" });
+  let resp;
+  try {
+    resp = await fetch(url, { ...opts, headers, credentials: "same-origin" });
+  } catch {
+    setServerOfflineBanner(true);
+    throw new Error("Cannot reach the local SCRFD server. Check that Start SCRFD is running.");
+  }
+  setServerOfflineBanner(false);
   const text = await resp.text();
   let data = null;
   try {
@@ -192,8 +207,19 @@ function switchTab(tabName) {
 
 function handleSessionExpired() {
   stopPolling();
+  stopRegWebcam();
+  document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+  const img = document.getElementById("live-stream-img");
+  if (img && img.dataset.streaming) {
+    img.removeAttribute("src");
+    delete img.dataset.streaming;
+  }
   state.user = null;
   state.csrfToken = null;
+  state.liveCamera = null;
+  state.lastFacesSig = "";
+  state.lastRecentSig = "";
+  setServerOfflineBanner(false);
   document.getElementById("app-view").classList.add("hidden");
   document.getElementById("login-view").classList.remove("hidden");
 }
@@ -321,9 +347,10 @@ function renderLiveStatus(st) {
     reconnOverlay.classList.add("hidden");
   }
 
-  // Video image attachment
+  // Video image attachment + fullscreen button visibility
   const img = document.getElementById("live-stream-img");
   const placeholder = document.getElementById("live-placeholder");
+  const fsBtn = document.getElementById("fullscreen-stream-btn");
   const activeStream = cam.camera_id !== null && statusStr !== "disconnected";
   if (activeStream) {
     if (!img.dataset.streaming) {
@@ -331,6 +358,7 @@ function renderLiveStatus(st) {
     }
     img.classList.remove("hidden");
     placeholder.classList.add("hidden");
+    if (fsBtn) fsBtn.classList.remove("hidden");
   } else {
     if (img.dataset.streaming) {
       img.removeAttribute("src");
@@ -338,6 +366,7 @@ function renderLiveStatus(st) {
     }
     img.classList.add("hidden");
     placeholder.classList.remove("hidden");
+    if (fsBtn) fsBtn.classList.add("hidden");
   }
 
   // Start/Stop button states + live capture button in registration modal
@@ -359,10 +388,11 @@ function renderLiveStatus(st) {
     if (opt) srcSelect.value = String(cam.camera_id);
   }
 
-  // Compact telemetry strip
+  // Compact telemetry strip with subtle health state tints
   const dispFps = Number(cam.displayed_fps || 0);
   const procFps = Number(cam.processed_fps || 0);
-  document.getElementById("live-displayed-fps").textContent = (dispFps > 0 ? dispFps : procFps).toFixed(1);
+  const shownFps = dispFps > 0 ? dispFps : procFps;
+  document.getElementById("live-displayed-fps").textContent = shownFps.toFixed(1);
   document.getElementById("live-resolution-sub").textContent = cam.frame_resolution || "—";
   document.getElementById("live-p95-ms").textContent =
     cam.processing_p95_ms != null ? `${Math.round(cam.processing_p95_ms)} ms` : "—";
@@ -377,6 +407,16 @@ function renderLiveStatus(st) {
   document.getElementById("live-gallery-count").textContent = String(gal.identity_count ?? 0);
   document.getElementById("live-gallery-sub").textContent =
     `${gal.embedding_count ?? 0} samples · live`;
+
+  const statusCell = statusTextEl.closest(".metric-cell");
+  if (statusCell) {
+    statusCell.classList.toggle("metric-ok", statusStr === "connected");
+    statusCell.classList.toggle("metric-warn", statusStr === "reconnecting" || statusStr === "connecting");
+  }
+  const dropCell = document.getElementById("live-dropped").closest(".metric-cell");
+  if (dropCell) {
+    dropCell.classList.toggle("metric-warn", activeStream && dropPct >= 15);
+  }
 
   // In-frame tracks list (diff-checked to avoid DOM thrash)
   const faces = Array.isArray(cam.latest_faces) ? cam.latest_faces : [];
@@ -423,10 +463,12 @@ function renderInFrameTracks(faces) {
       badgeClass = "pill-checking";
       displayName = "Checking";
     }
+    const scoreNum = ds === "match" && f.match_score != null ? Number(f.match_score) : Number(f.det_score || 0);
+    const scorePct = Math.max(8, Math.min(100, Math.round(scoreNum * 100)));
     const scoreText =
       ds === "match" && f.match_score != null
-        ? `Score ${Number(f.match_score).toFixed(2)}`
-        : `Det ${Number(f.det_score || 0).toFixed(2)}`;
+        ? `Match ${scoreNum.toFixed(2)}`
+        : `Det ${scoreNum.toFixed(2)}`;
     return `
       <div class="track-row" data-track-state="${escapeHtml(ds)}">
         <div class="track-main">
@@ -436,8 +478,9 @@ function renderInFrameTracks(faces) {
             <span class="pill ${badgeClass}">${escapeHtml(ds === "match" ? "Confirmed" : ds === "checking" ? "Checking" : "Unknown")}</span>
           </div>
           <span class="muted small-copy mono">${escapeHtml(scoreText)}</span>
+          <div class="conf-bar" aria-hidden="true"><div class="conf-bar-fill ${ds === "match" ? "" : "conf-warn"}" style="width:${scorePct}%"></div></div>
         </div>
-        ${admin && ds !== "match" ? `<button type="button" class="btn btn-ghost btn-sm" data-quick-register="1">Register</button>` : ""}
+        ${admin && ds !== "match" ? `<button type="button" class="btn btn-secondary btn-sm" data-quick-register="1">Register</button>` : ""}
       </div>
     `;
   }).join("");
@@ -490,12 +533,40 @@ async function refreshCameras() {
     }
   }
   document.getElementById("test-source-btn").disabled = !state.cameras.length;
+  const editSrcBtn = document.getElementById("edit-source-btn");
+  if (editSrcBtn) editSrcBtn.disabled = !state.cameras.length;
   const startBtn = document.getElementById("start-stream-btn");
   const emptyStartBtn = document.getElementById("empty-start-btn");
   if (startBtn) startBtn.disabled = !state.cameras.length;
-  if (emptyStartBtn) emptyStartBtn.disabled = !state.cameras.length;
+  if (emptyStartBtn) {
+    emptyStartBtn.disabled = false;
+    emptyStartBtn.textContent = state.cameras.length ? "Start Selected Source" : "Connect Camera";
+  }
 
   renderSettingsCameraList();
+}
+
+function openCameraModal(existingCam = null) {
+  const form = document.getElementById("quick-source-form");
+  form.reset();
+  setBanner(document.getElementById("qs-feedback"), "");
+  const idInput = document.getElementById("qs-camera-id");
+  const titleEl = document.getElementById("add-source-title");
+  const submitBtn = document.getElementById("qs-submit-btn");
+  if (existingCam) {
+    idInput.value = String(existingCam.id);
+    document.getElementById("qs-name").value = existingCam.name || "";
+    document.getElementById("qs-url").value = existingCam.url || "";
+    document.getElementById("qs-protocol").value = existingCam.protocol || "http_mjpeg";
+    titleEl.textContent = `Edit Camera · ${existingCam.name}`;
+    const isActive = state.liveCamera && state.liveCamera.camera_id === existingCam.id && state.liveCamera.status !== "disconnected";
+    submitBtn.textContent = isActive ? "Save & Reconnect" : "Save Changes";
+  } else {
+    idInput.value = "";
+    titleEl.textContent = "Connect Camera";
+    submitBtn.textContent = "Save Source";
+  }
+  openModal("add-source-modal");
 }
 
 async function testSelectedSource() {
@@ -607,9 +678,10 @@ function renderPeopleGrid() {
   }
 
   grid.innerHTML = filtered.map((p) => {
+    const mon = escapeHtml(initials(p.name));
     const avatarHtml = p.avatar_url
-      ? `<img class="avatar" src="${escapeHtml(p.avatar_url)}" alt="${escapeHtml(p.name)}" loading="lazy" />`
-      : `<div class="avatar" aria-hidden="true">${escapeHtml(initials(p.name))}</div>`;
+      ? `<img class="avatar" src="${escapeHtml(p.avatar_url)}" alt="${escapeHtml(p.name)}" loading="lazy" onerror="this.outerHTML='<div class=&quot;avatar&quot; aria-hidden=&quot;true&quot;>${mon}</div>'" />`
+      : `<div class="avatar" aria-hidden="true">${mon}</div>`;
     const sampleBadge = p.sample_count > 0
       ? `<span class="pill pill-match">${p.sample_count} sample${p.sample_count === 1 ? "" : "s"}</span>`
       : `<span class="pill pill-warn">No samples</span>`;
@@ -637,14 +709,17 @@ function renderPeopleGrid() {
   }).join("");
 }
 
-function openRegisterWizard(existingPerson = null) {
+function openRegisterWizard(existingPerson = null, opts = {}) {
   stopRegWebcam();
   state.reg = {
     mode: existingPerson ? "existing" : "new",
     personId: existingPerson ? existingPerson.id : null,
     name: existingPerson ? existingPerson.name : "",
     notes: existingPerson ? existingPerson.notes || "" : "",
+    autoCaptureLive: Boolean(opts && opts.autoCaptureLive),
     samples: [],
+    pendingPicker: null,
+    pickerQueue: [],
     webcamStream: null,
   };
 
@@ -652,8 +727,11 @@ function openRegisterWizard(existingPerson = null) {
   document.getElementById("reg-notes").value = state.reg.notes;
   setBanner(document.getElementById("reg-step1-error"), "");
   setBanner(document.getElementById("reg-step2-error"), "");
-  clearFacePicker();
+  clearFacePicker(true);
   document.getElementById("reg-file-input").value = "";
+
+  const stepper = document.getElementById("reg-stepper");
+  if (stepper) stepper.classList.toggle("hidden", Boolean(existingPerson));
 
   if (existingPerson) {
     document.getElementById("register-step-label").textContent = "Add Face Samples";
@@ -674,6 +752,8 @@ function showRegStep(stepNum) {
   const backBtn = document.getElementById("reg-back-btn");
   const nextBtn = document.getElementById("reg-next-btn");
   const saveBtn = document.getElementById("reg-save-btn");
+  const ind1 = document.getElementById("reg-step-ind-1");
+  const ind2 = document.getElementById("reg-step-ind-2");
 
   if (stepNum === 1) {
     s1.classList.remove("hidden");
@@ -681,6 +761,10 @@ function showRegStep(stepNum) {
     backBtn.classList.add("hidden");
     nextBtn.classList.remove("hidden");
     saveBtn.classList.add("hidden");
+    if (ind1 && ind2) {
+      ind1.className = "wizard-step active";
+      ind2.className = "wizard-step";
+    }
     document.getElementById("register-step-label").textContent = "Step 1 of 2 · Identity";
     document.getElementById("register-modal-title").textContent = "Register Person";
   } else {
@@ -689,6 +773,10 @@ function showRegStep(stepNum) {
     backBtn.classList.toggle("hidden", state.reg.mode === "existing");
     nextBtn.classList.add("hidden");
     saveBtn.classList.remove("hidden");
+    if (ind1 && ind2) {
+      ind1.className = "wizard-step done";
+      ind2.className = "wizard-step active";
+    }
     if (state.reg.mode === "new") {
       document.getElementById("register-step-label").textContent = `Step 2 of 2 · Face Samples for ${state.reg.name}`;
       document.getElementById("register-modal-title").textContent = `Add Face Samples · ${state.reg.name}`;
@@ -721,20 +809,37 @@ function handleRegStep1Next() {
   state.reg.name = name;
   state.reg.notes = notes;
   showRegStep(2);
+  if (state.reg.autoCaptureLive && state.liveCamera && state.liveCamera.status === "connected") {
+    state.reg.autoCaptureLive = false;
+    previewLiveCameraSample();
+  }
 }
 
-function clearFacePicker() {
+function clearFacePicker(clearQueue = false) {
   state.reg.pendingPicker = null;
+  if (clearQueue) {
+    state.reg.pickerQueue = [];
+  }
+  if (!clearQueue && state.reg.pickerQueue && state.reg.pickerQueue.length > 0) {
+    const nextItem = state.reg.pickerQueue.shift();
+    showFacePicker(nextItem.sourceLabel, nextItem.previewJpeg, nextItem.candidates, nextItem.message, true);
+    return;
+  }
   const box = document.getElementById("reg-picker-box");
   if (box) box.classList.add("hidden");
   const grid = document.getElementById("reg-picker-grid");
   if (grid) grid.innerHTML = "";
 }
 
-function showFacePicker(sourceLabel, previewJpeg, candidates, message) {
+function showFacePicker(sourceLabel, previewJpeg, candidates, message, fromQueue = false) {
+  if (!fromQueue && state.reg.pendingPicker) {
+    state.reg.pickerQueue.push({ sourceLabel, previewJpeg, candidates, message });
+    return;
+  }
   state.reg.pendingPicker = { sourceLabel, candidates };
+  const qNote = state.reg.pickerQueue.length ? ` (${state.reg.pickerQueue.length} more queued)` : "";
   document.getElementById("reg-picker-title").textContent =
-    `${candidates.length} faces detected — select ${state.reg.name || "the right person"}`;
+    `${candidates.length} faces detected — select ${state.reg.name || "the right person"}${qNote}`;
   document.getElementById("reg-picker-hint").textContent =
     message || "Click the face that belongs to this person, or dismiss and capture a single-face frame.";
   document.getElementById("reg-picker-preview").src = previewJpeg;
@@ -1073,9 +1178,12 @@ function bindDropzone(dropzoneId, inputId, labelId, onFiles) {
 async function handlePhotoAnalyze(e) {
   e.preventDefault();
   const file = document.getElementById("photo-file").files[0];
-  if (!file) return;
-  const btn = document.getElementById("photo-submit-btn");
   const out = document.getElementById("photo-result");
+  if (!file) {
+    out.innerHTML = `<div class="alert alert-warn">Please select or drop a photo first.</div>`;
+    return;
+  }
+  const btn = document.getElementById("photo-submit-btn");
   btn.disabled = true;
   btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Analyzing…`;
   out.innerHTML = `<div class="alert">Running SCRFD detection and gallery matching…</div>`;
@@ -1121,9 +1229,12 @@ async function handlePhotoAnalyze(e) {
 async function handleVideoAnalyze(e) {
   e.preventDefault();
   const file = document.getElementById("video-file").files[0];
-  if (!file) return;
-  const btn = document.getElementById("video-submit-btn");
   const out = document.getElementById("video-result");
+  if (!file) {
+    out.innerHTML = `<div class="alert alert-warn">Please select or drop a video clip first.</div>`;
+    return;
+  }
+  const btn = document.getElementById("video-submit-btn");
   btn.disabled = true;
   btn.innerHTML = `<span class="spinner" aria-hidden="true"></span> Analyzing Clip…`;
   out.innerHTML = `<div class="alert">Processing recorded clip frames on CPU…</div>`;
@@ -1261,6 +1372,7 @@ function renderSettingsCameraList() {
         <span class="muted small-copy mono">${escapeHtml(c.protocol)} · ${escapeHtml(c.url)}</span>
       </div>
       <div class="row-actions">
+        <button type="button" class="btn btn-ghost btn-sm" data-cam-action="edit" data-cam-id="${c.id}">Edit</button>
         <button type="button" class="btn btn-secondary btn-sm" data-cam-action="test" data-cam-id="${c.id}">Test</button>
         <button type="button" class="btn btn-primary btn-sm" data-cam-action="start" data-cam-id="${c.id}">Start</button>
         <button type="button" class="btn btn-danger-outline btn-sm" data-cam-action="delete" data-cam-id="${c.id}">Delete</button>
@@ -1366,16 +1478,49 @@ function wireEvents() {
   document.getElementById("empty-goto-media-btn").addEventListener("click", () => switchTab("media"));
   document.getElementById("goto-events-link").addEventListener("click", () => switchTab("events"));
 
+  // Login password visibility toggle
+  const togglePwBtn = document.getElementById("toggle-login-pw");
+  if (togglePwBtn) {
+    togglePwBtn.addEventListener("click", () => {
+      const pwInput = document.getElementById("login-password");
+      const isHidden = pwInput.type === "password";
+      pwInput.type = isHidden ? "text" : "password";
+      togglePwBtn.setAttribute("aria-label", isHidden ? "Hide password" : "Show password");
+    });
+  }
+
   // Live Monitor Controls
   document.getElementById("test-source-btn").addEventListener("click", testSelectedSource);
   document.getElementById("start-stream-btn").addEventListener("click", () => startSelectedSource());
-  document.getElementById("empty-start-btn").addEventListener("click", () => startSelectedSource());
+  document.getElementById("empty-start-btn").addEventListener("click", () => {
+    if (!state.cameras.length) {
+      openCameraModal(null);
+    } else {
+      startSelectedSource();
+    }
+  });
   document.getElementById("stop-stream-btn").addEventListener("click", stopActiveStream);
   document.getElementById("live-register-person-btn").addEventListener("click", () => openRegisterWizard(null));
-  document.getElementById("quick-add-source-btn").addEventListener("click", () => {
-    document.getElementById("quick-source-form").reset();
-    setBanner(document.getElementById("qs-feedback"), "");
-    openModal("add-source-modal");
+  document.getElementById("quick-add-source-btn").addEventListener("click", () => openCameraModal(null));
+  document.getElementById("edit-source-btn").addEventListener("click", () => {
+    const cid = Number(document.getElementById("live-source-select").value);
+    const cam = state.cameras.find((c) => c.id === cid);
+    if (cam) openCameraModal(cam);
+  });
+  document.getElementById("reconnect-edit-btn").addEventListener("click", () => {
+    const activeId = state.liveCamera && state.liveCamera.camera_id;
+    const cam = state.cameras.find((c) => c.id === activeId) || state.cameras[0];
+    if (cam) openCameraModal(cam);
+  });
+  document.getElementById("reconnect-stop-btn").addEventListener("click", stopActiveStream);
+  document.getElementById("fullscreen-stream-btn").addEventListener("click", () => {
+    const stage = document.getElementById("live-video-stage");
+    if (!stage) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (stage.requestFullscreen) {
+      stage.requestFullscreen().catch(() => {});
+    }
   });
 
   // Multi-face enrollment picker handlers
@@ -1407,10 +1552,10 @@ function wireEvents() {
     }
   });
 
-  // Quick Register from In-Frame Unknown track
+  // Quick Register from In-Frame Unknown track (auto-captures live frame on Step 2!)
   document.getElementById("live-faces-list").addEventListener("click", (e) => {
     if (e.target.closest("[data-quick-register]")) {
-      openRegisterWizard(null);
+      openRegisterWizard(null, { autoCaptureLive: true });
     }
   });
 
@@ -1439,22 +1584,49 @@ function wireEvents() {
   document.getElementById("quick-source-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fb = document.getElementById("qs-feedback");
+    const submitBtn = document.getElementById("qs-submit-btn");
+    const editId = document.getElementById("qs-camera-id").value.trim();
+    const payload = {
+      name: document.getElementById("qs-name").value.trim(),
+      url: document.getElementById("qs-url").value.trim(),
+      protocol: document.getElementById("qs-protocol").value,
+    };
+    if (!payload.name || !payload.url) {
+      setBanner(fb, "Both source name and LAN URL are required.", "warn");
+      return;
+    }
+    if (submitBtn) submitBtn.disabled = true;
     try {
-      const res = await api("/api/cameras", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: document.getElementById("qs-name").value.trim(),
-          url: document.getElementById("qs-url").value.trim(),
-          protocol: document.getElementById("qs-protocol").value,
-        }),
-      });
+      let savedCam;
+      if (editId) {
+        const res = await api(`/api/cameras/${Number(editId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        savedCam = res.camera;
+      } else {
+        const res = await api("/api/cameras", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        savedCam = res.camera;
+      }
+      const wasActive = Boolean(
+        editId && state.liveCamera && state.liveCamera.camera_id === Number(editId) && state.liveCamera.status !== "disconnected"
+      );
       closeModal("add-source-modal");
       await refreshCameras();
-      document.getElementById("live-source-select").value = String(res.camera.id);
-      showToast(`Saved stream source "${res.camera.name}"`, "ok");
+      document.getElementById("live-source-select").value = String(savedCam.id);
+      showToast(editId ? `Updated "${savedCam.name}"` : `Saved stream source "${savedCam.name}"`, "ok");
+      if (wasActive) {
+        await startSelectedSource(savedCam.id);
+      }
     } catch (err) {
       setBanner(fb, err.message, "danger");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -1489,6 +1661,12 @@ function wireEvents() {
   // Guided Register / Add Samples Wizard
   document.getElementById("reg-next-btn").addEventListener("click", handleRegStep1Next);
   document.getElementById("reg-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleRegStep1Next();
+    }
+  });
+  document.getElementById("reg-notes").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
       handleRegStep1Next();
@@ -1598,6 +1776,13 @@ function wireEvents() {
   // Event History
   document.getElementById("refresh-events-btn").addEventListener("click", refreshEvents);
   document.getElementById("apply-filters-btn").addEventListener("click", refreshEvents);
+  document.getElementById("clear-filters-btn").addEventListener("click", () => {
+    document.getElementById("filter-search").value = "";
+    document.getElementById("filter-source").value = "";
+    document.getElementById("filter-outcome").value = "";
+    document.getElementById("filter-review").value = "";
+    refreshEvents();
+  });
   document.getElementById("filter-search").addEventListener("keydown", (e) => {
     if (e.key === "Enter") refreshEvents();
   });
@@ -1678,7 +1863,10 @@ function wireEvents() {
     if (!btn) return;
     const cid = Number(btn.dataset.camId);
     const act = btn.dataset.camAction;
-    if (act === "start") {
+    if (act === "edit") {
+      const cam = state.cameras.find((c) => c.id === cid);
+      if (cam) openCameraModal(cam);
+    } else if (act === "start") {
       await startSelectedSource(cid);
     } else if (act === "test") {
       const fb = document.getElementById("camera-form-feedback");
