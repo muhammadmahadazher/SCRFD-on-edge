@@ -362,7 +362,19 @@ class LiveCameraWorker:
                 result["detail"] = f"Stream reachable ({w}x{h}, {elapsed_ms:.0f} ms)."
             except Exception as exc:
                 result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-                result["detail"] = f"Connection failed: {exc}"
+                err_txt = str(exc)
+                low = err_txt.lower()
+                if "refused" in low:
+                    result["detail"] = (
+                        "Camera unavailable (connection refused). Open DroidCam or IP Webcam on the phone "
+                        "and confirm it is on the same Wi-Fi network."
+                    )
+                elif "no route" in low or "unreachable" in low or "name or service" in low:
+                    result["detail"] = (
+                        "Camera host unreachable. Check the phone IP address and verify both devices share the same LAN."
+                    )
+                else:
+                    result["detail"] = f"Connection failed: {err_txt}"
             finally:
                 if reader is not None:
                     try:
@@ -375,7 +387,10 @@ class LiveCameraWorker:
         probe_thread.join(timeout=max(0.5, float(timeout_s)))
         if probe_thread.is_alive():
             result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-            result["detail"] = f"Timed out after {timeout_s:.1f}s waiting for a frame."
+            result["detail"] = (
+                f"Timed out after {timeout_s:.1f}s waiting for a frame. "
+                "Keep the phone screen awake, verify DroidCam is streaming, and check the IP/port."
+            )
         return result
 
     def _enqueue_latest(self, frame: np.ndarray) -> None:

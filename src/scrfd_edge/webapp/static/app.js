@@ -344,7 +344,7 @@ function renderLiveStatus(st) {
   const stopBtn = document.getElementById("stop-stream-btn");
   const startBtn = document.getElementById("start-stream-btn");
   if (stopBtn) stopBtn.disabled = !activeStream;
-  if (startBtn) startBtn.textContent = activeStream ? "Switch Source" : "Start";
+  if (startBtn) startBtn.textContent = activeStream ? "Switch Feed" : "Start Feed";
 
   const liveCapBtn = document.getElementById("reg-capture-live-btn");
   if (liveCapBtn) {
@@ -652,6 +652,7 @@ function openRegisterWizard(existingPerson = null) {
   document.getElementById("reg-notes").value = state.reg.notes;
   setBanner(document.getElementById("reg-step1-error"), "");
   setBanner(document.getElementById("reg-step2-error"), "");
+  clearFacePicker();
   document.getElementById("reg-file-input").value = "";
 
   if (existingPerson) {
@@ -722,6 +723,31 @@ function handleRegStep1Next() {
   showRegStep(2);
 }
 
+function clearFacePicker() {
+  state.reg.pendingPicker = null;
+  const box = document.getElementById("reg-picker-box");
+  if (box) box.classList.add("hidden");
+  const grid = document.getElementById("reg-picker-grid");
+  if (grid) grid.innerHTML = "";
+}
+
+function showFacePicker(sourceLabel, previewJpeg, candidates, message) {
+  state.reg.pendingPicker = { sourceLabel, candidates };
+  document.getElementById("reg-picker-title").textContent =
+    `${candidates.length} faces detected — select ${state.reg.name || "the right person"}`;
+  document.getElementById("reg-picker-hint").textContent =
+    message || "Click the face that belongs to this person, or dismiss and capture a single-face frame.";
+  document.getElementById("reg-picker-preview").src = previewJpeg;
+  document.getElementById("reg-picker-grid").innerHTML = candidates.map((c, idx) => `
+    <button type="button" class="face-picker-option" data-pick-candidate="${idx}">
+      <img src="${c.aligned_crop_jpeg}" alt="Candidate face #${c.index}" />
+      <strong>Pick Face #${c.index}</strong>
+      <span class="muted small-copy mono">det ${Number(c.det_score || 0).toFixed(2)} · ${c.face_size_px[0]}×${c.face_size_px[1]}px</span>
+    </button>
+  `).join("");
+  document.getElementById("reg-picker-box").classList.remove("hidden");
+}
+
 async function previewAndStageFile(file, customLabel) {
   const id = `s_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const entry = {
@@ -739,14 +765,20 @@ async function previewAndStageFile(file, customLabel) {
 
   const fd = new FormData();
   fd.append("source", "upload");
+  fd.append("allow_multi_select", "true");
   fd.append("file", file, file.name || "capture.jpg");
   try {
     const res = await api("/api/enroll/preview", { method: "POST", body: fd });
-    entry.status = "valid";
-    entry.token = res.sample_token;
-    entry.crop = res.aligned_crop_jpeg;
-    entry.detScore = res.det_score;
-    entry.sizePx = res.face_size_px;
+    if (res.selection_required && Array.isArray(res.candidates) && res.candidates.length > 1) {
+      state.reg.samples = state.reg.samples.filter((s) => s.id !== id);
+      showFacePicker(entry.label, res.preview_jpeg, res.candidates, res.message);
+    } else {
+      entry.status = "valid";
+      entry.token = res.sample_token;
+      entry.crop = res.aligned_crop_jpeg;
+      entry.detScore = res.det_score;
+      entry.sizePx = res.face_size_px;
+    }
   } catch (err) {
     entry.status = "rejected";
     entry.reason = err.message || "Face check failed.";
@@ -771,13 +803,19 @@ async function previewLiveCameraSample() {
 
   const fd = new FormData();
   fd.append("source", "live_camera");
+  fd.append("allow_multi_select", "true");
   try {
     const res = await api("/api/enroll/preview", { method: "POST", body: fd });
-    entry.status = "valid";
-    entry.token = res.sample_token;
-    entry.crop = res.aligned_crop_jpeg;
-    entry.detScore = res.det_score;
-    entry.sizePx = res.face_size_px;
+    if (res.selection_required && Array.isArray(res.candidates) && res.candidates.length > 1) {
+      state.reg.samples = state.reg.samples.filter((s) => s.id !== id);
+      showFacePicker(entry.label, res.preview_jpeg, res.candidates, res.message);
+    } else {
+      entry.status = "valid";
+      entry.token = res.sample_token;
+      entry.crop = res.aligned_crop_jpeg;
+      entry.detScore = res.det_score;
+      entry.sizePx = res.face_size_px;
+    }
   } catch (err) {
     entry.status = "rejected";
     entry.reason = err.message || "Could not capture a valid face from the live stream.";
@@ -1333,10 +1371,33 @@ function wireEvents() {
   document.getElementById("start-stream-btn").addEventListener("click", () => startSelectedSource());
   document.getElementById("empty-start-btn").addEventListener("click", () => startSelectedSource());
   document.getElementById("stop-stream-btn").addEventListener("click", stopActiveStream);
+  document.getElementById("live-register-person-btn").addEventListener("click", () => openRegisterWizard(null));
   document.getElementById("quick-add-source-btn").addEventListener("click", () => {
     document.getElementById("quick-source-form").reset();
     setBanner(document.getElementById("qs-feedback"), "");
     openModal("add-source-modal");
+  });
+
+  // Multi-face enrollment picker handlers
+  document.getElementById("reg-picker-cancel-btn").addEventListener("click", clearFacePicker);
+  document.getElementById("reg-picker-grid").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-pick-candidate]");
+    if (!btn || !state.reg.pendingPicker) return;
+    const idx = Number(btn.dataset.pickCandidate);
+    const c = state.reg.pendingPicker.candidates[idx];
+    if (!c) return;
+    state.reg.samples.push({
+      id: `s_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      label: `${state.reg.pendingPicker.sourceLabel} (Face #${c.index})`,
+      status: "valid",
+      token: c.sample_token,
+      crop: c.aligned_crop_jpeg,
+      detScore: c.det_score,
+      sizePx: c.face_size_px,
+      reason: null,
+    });
+    clearFacePicker();
+    renderRegSamples();
   });
 
   // Auto-recover MJPEG img if browser closes socket while backend is connected

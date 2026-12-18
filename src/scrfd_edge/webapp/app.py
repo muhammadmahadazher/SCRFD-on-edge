@@ -287,6 +287,18 @@ def create_app(
             return HTMLResponse("<h1>SCRFD-on-Edge Web App</h1><p>UI static files missing.</p>")
         return HTMLResponse(idx_file.read_text(encoding="utf-8"))
 
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="7" fill="#0B1220"/>'
+            '<path d="M7 11V8a1 1 0 0 1 1-1h3M21 7h3a1 1 0 0 1 1 1v3M25 21v3a1 1 0 0 1-1 1h-3M11 25H8a1 1 0 0 1-1-1v-3" '
+            'stroke="#5AA7FF" stroke-width="2.2" fill="none" stroke-linecap="round"/>'
+            '<circle cx="16" cy="15" r="3.2" fill="#5AA7FF"/>'
+            '</svg>'
+        )
+        return Response(content=svg, media_type="image/svg+xml")
+
     # --- Auth & Users ---
     @app.get("/api/auth/me")
     def auth_me(request: Request) -> dict[str, Any]:
@@ -496,6 +508,7 @@ def create_app(
         request: Request,
         file: UploadFile | None = File(default=None),
         source: str = Form(default="upload"),
+        allow_multi_select: bool = Form(default=False),
     ) -> dict[str, Any]:
         sess = auth.require_role(request, ("admin",), check_csrf=True)
         settings = db.get_pipeline_settings()
@@ -503,21 +516,70 @@ def create_app(
         if source == "live_camera":
             bgr = camera_worker.get_latest_raw_frame()
             if bgr is None:
-                raise HTTPException(status_code=400, detail="No live camera frame available. Start a stream first.")
+                raise HTTPException(
+                    status_code=400,
+                    detail="No live camera frame available. Connect a camera and start the feed first.",
+                )
         else:
             if file is None:
                 raise HTTPException(status_code=400, detail="Image file is required.")
             data = await _read_bounded_upload(file, settings.max_upload_mb * 1024 * 1024)
             bgr = _decode_uploaded_image(data)
 
-        try:
-            det, crop, emb = pipeline.extract_single_enrollment_face(
-                bgr,
-                conf_thresh=max(0.40, settings.det_conf_thresh),
-                nms_thresh=settings.nms_thresh,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+        if allow_multi_select:
+            try:
+                candidates = pipeline.extract_enrollment_candidates(
+                    bgr,
+                    conf_thresh=max(0.40, settings.det_conf_thresh),
+                    nms_thresh=settings.nms_thresh,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+
+            if len(candidates) > 1:
+                preview = bgr.copy()
+                out_candidates: list[dict[str, Any]] = []
+                for idx, (det, crop, emb) in enumerate(candidates, start=1):
+                    tok = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb)
+                    bw = int(round(float(det.bbox[2] - det.bbox[0])))
+                    bh = int(round(float(det.bbox[3] - det.bbox[1])))
+                    x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
+                    cv2.rectangle(preview, (x1, y1), (x2, y2), (255, 167, 90), 2, cv2.LINE_AA)
+                    badge = f"Face #{idx}"
+                    (tw, th), _ = cv2.getTextSize(badge, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+                    by1 = max(2, y1 - th - 10)
+                    cv2.rectangle(preview, (x1, by1), (x1 + tw + 14, by1 + th + 10), (255, 167, 90), -1)
+                    cv2.putText(preview, badge, (x1 + 7, by1 + th + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (11, 18, 32), 1, cv2.LINE_AA)
+                    out_candidates.append(
+                        {
+                            "index": idx,
+                            "det_score": round(float(det.score), 4),
+                            "face_size_px": [bw, bh],
+                            "bbox": [round(float(v), 2) for v in det.bbox],
+                            "sample_token": tok,
+                            "aligned_crop_jpeg": _encode_jpeg_b64(crop),
+                        }
+                    )
+                return {
+                    "face_count": len(out_candidates),
+                    "selection_required": True,
+                    "message": (
+                        f"{len(out_candidates)} faces detected — pick the face that belongs to this person "
+                        "or capture a single-face frame."
+                    ),
+                    "preview_jpeg": _encode_jpeg_b64(preview),
+                    "candidates": out_candidates,
+                }
+            det, crop, emb = candidates[0]
+        else:
+            try:
+                det, crop, emb = pipeline.extract_single_enrollment_face(
+                    bgr,
+                    conf_thresh=max(0.40, settings.det_conf_thresh),
+                    nms_thresh=settings.nms_thresh,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
         sample_token = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb)
         bw = int(round(float(det.bbox[2] - det.bbox[0])))
@@ -527,10 +589,11 @@ def create_app(
         x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
         cv2.rectangle(preview, (x1, y1), (x2, y2), (129, 185, 16), 2, cv2.LINE_AA)
         for lx, ly in det.landmarks:
-            cv2.circle(preview, (int(round(lx)), int(round(ly))), 3, (235, 242, 255), -1, cv2.LINE_AA)
+            cv2.circle(preview, (int(round(lx)), int(round(ly))), 3, (230, 237, 247), -1, cv2.LINE_AA)
 
         return {
             "face_count": 1,
+            "selection_required": False,
             "det_score": round(float(det.score), 4),
             "face_size_px": [bw, bh],
             "bbox": [round(float(v), 2) for v in det.bbox],

@@ -899,6 +899,43 @@ class RecognitionPipeline:
         det_ms = (time.perf_counter() - t0) * 1000.0
         return dets, meta, det_ms
 
+    def extract_enrollment_candidates(
+        self,
+        bgr_image: np.ndarray,
+        *,
+        conf_thresh: float = 0.50,
+        nms_thresh: float = 0.40,
+        max_candidates: int = 6,
+    ) -> list[tuple[Detection, np.ndarray, np.ndarray]]:
+        """Detect, filter, sort left-to-right, align, and embed candidate faces for enrollment selection."""
+        dets, _, _ = self.detect_faces(bgr_image, conf_thresh=conf_thresh, nms_thresh=nms_thresh)
+        if len(dets) == 0:
+            raise ValueError("No face detected in enrollment image. Ensure the face is clearly visible and well-lit.")
+        valid_dets = []
+        too_small: list[tuple[int, int]] = []
+        for det in dets:
+            bw = float(det.bbox[2] - det.bbox[0])
+            bh = float(det.bbox[3] - det.bbox[1])
+            if min(bw, bh) < 24.0:
+                too_small.append((int(round(bw)), int(round(bh))))
+            else:
+                valid_dets.append(det)
+        if not valid_dets:
+            bw, bh = too_small[0]
+            raise ValueError(
+                f"Face is too small ({bw}x{bh} px); move closer or use a clearer photo."
+            )
+        # Sort left-to-right so candidate #1, #2, ... match operator's visual scan order
+        valid_dets.sort(key=lambda d: float(d.bbox[0]))
+        valid_dets = valid_dets[: max(1, int(max_candidates))]
+        candidates: list[tuple[Detection, np.ndarray, np.ndarray]] = []
+        for det in valid_dets:
+            crop, _ = align_face(bgr_image, det.landmarks, image_size=int(self.embedder.input_size[0]))
+            with self._embed_lock:
+                embedding = self.embedder.embed(crop)
+            candidates.append((det, crop, embedding))
+        return candidates
+
     def extract_single_enrollment_face(
         self,
         bgr_image: np.ndarray,
@@ -1100,7 +1137,10 @@ def draw_frame_analysis(
     """Render clean tracking boxes, track IDs, confirmed names, Checking/Unknown states, and subtle landmarks."""
     out = bgr_image.copy()
     h, w = out.shape[:2]
-    for face in analysis.faces:
+    placed_pills: list[tuple[int, int, int, int]] = []
+    # Sort left-to-right for deterministic multi-face rendering
+    ordered_faces = sorted(analysis.faces, key=lambda f: float(f.bbox[0]))
+    for face in ordered_faces:
         x1 = max(0, min(w - 1, int(round(face.bbox[0]))))
         y1 = max(0, min(h - 1, int(round(face.bbox[1]))))
         x2 = max(x1 + 1, min(w - 1, int(round(face.bbox[2]))))
@@ -1108,19 +1148,19 @@ def draw_frame_analysis(
 
         d_state = face.display_state
         if d_state == "match" or (face.outcome == OUTCOME_MATCH and not face.uncertain):
-            accent = (129, 185, 16)  # Emerald #10B981
-            text_color = (248, 250, 252)
+            accent = (129, 185, 16)  # Green #10B981
+            text_color = (230, 237, 247)
             state_label = face.label
         elif d_state == "checking" or face.uncertain:
             accent = (11, 158, 245)  # Amber #F59E0B
-            text_color = (15, 23, 42)
+            text_color = (11, 18, 32)
             state_label = "Checking"
         else:
-            accent = (94, 63, 244)  # Rose #F43F5E
-            text_color = (248, 250, 252)
+            accent = (58, 138, 245)  # Warm amber-orange for Unknown (distinct from Checking & Match)
+            text_color = (11, 18, 32)
             state_label = LABEL_UNKNOWN
 
-        # Clean 2px tracking box with subtle corner ticks
+        # Clean 2px tracking box with crisp corner accents
         cv2.rectangle(out, (x1, y1), (x2, y2), accent, 2, cv2.LINE_AA)
         clen = max(8, min(18, (x2 - x1) // 5, (y2 - y1) // 5))
         for cx, cy, dx, dy in (
@@ -1133,7 +1173,7 @@ def draw_frame_analysis(
             cv2.line(out, (cx, cy), (cx, cy + dy * clen), accent, 3, cv2.LINE_AA)
 
         for lx, ly in face.landmarks:
-            cv2.circle(out, (int(round(lx)), int(round(ly))), 2, (235, 242, 255), -1, cv2.LINE_AA)
+            cv2.circle(out, (int(round(lx)), int(round(ly))), 2, (230, 237, 247), -1, cv2.LINE_AA)
 
         parts = []
         if face.track_id is not None:
@@ -1152,8 +1192,16 @@ def draw_frame_analysis(
         pill_h = th + baseline + pad_y * 2
         px1 = max(0, min(w - pill_w, x1))
         py1 = y1 - pill_h - 4 if (y1 - pill_h - 4) >= 4 else min(h - pill_h - 2, y1 + 4)
+
+        # Nudge vertically if overlapping an already-placed multi-face pill
+        for ox1, oy1, ox2, oy2 in placed_pills:
+            if px1 < ox2 and (px1 + pill_w) > ox1 and py1 < oy2 and (py1 + pill_h) > oy1:
+                alt_y = oy1 - pill_h - 4
+                py1 = alt_y if alt_y >= 4 else min(h - pill_h - 2, oy2 + 4)
+
         px2 = min(w - 1, px1 + pill_w)
         py2 = min(h - 1, py1 + pill_h)
+        placed_pills.append((px1, py1, px2, py2))
 
         cv2.rectangle(out, (px1, py1), (px2, py2), accent, -1)
         cv2.putText(
@@ -1172,7 +1220,7 @@ def draw_frame_analysis(
         if analysis.fallback_active:
             banner = f"CPU FALLBACK | {banner}"
         (bw, bh), base = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
-        cv2.rectangle(out, (10, 10), (min(w - 10, 10 + bw + 18), 10 + bh + base + 12), (15, 23, 38), -1)
-        bcolor = (11, 158, 245) if analysis.fallback_active else (226, 232, 240)
+        cv2.rectangle(out, (10, 10), (min(w - 10, 10 + bw + 18), 10 + bh + base + 12), (21, 34, 56), -1)
+        bcolor = (11, 158, 245) if analysis.fallback_active else (230, 237, 247)
         cv2.putText(out, banner, (19, 10 + bh + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.48, bcolor, 1, cv2.LINE_AA)
     return out

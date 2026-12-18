@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SCRFD-on-Edge · Operator Console</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -101,12 +102,13 @@
           <div class="source-controls">
             <label for="live-source-select" class="sr-only">Saved stream source</label>
             <select id="live-source-select" class="select-source" aria-label="Saved stream source"></select>
-            <button type="button" id="quick-add-source-btn" class="btn btn-ghost btn-sm admin-only" title="Add stream source">+ Source</button>
+            <button type="button" id="quick-add-source-btn" class="btn btn-secondary admin-only" title="Add or connect a phone/LAN camera">Connect Camera</button>
           </div>
           <div class="action-controls">
-            <button type="button" id="test-source-btn" class="btn btn-secondary">Test Connection</button>
-            <button type="button" id="start-stream-btn" class="btn btn-primary admin-only">Start</button>
+            <button type="button" id="test-source-btn" class="btn btn-ghost">Test Connection</button>
+            <button type="button" id="start-stream-btn" class="btn btn-primary admin-only">Start Feed</button>
             <button type="button" id="stop-stream-btn" class="btn btn-danger-outline admin-only" disabled>Stop</button>
+            <button type="button" id="live-register-person-btn" class="btn btn-secondary admin-only">+ Register Person</button>
           </div>
         </div>
 
@@ -566,6 +568,17 @@
         </div>
 
         <div id="reg-step2-error" class="alert alert-danger hidden" role="alert"></div>
+
+        <!-- Explicit multi-face picker when >1 face appears in a live frame or photo -->
+        <div id="reg-picker-box" class="face-picker-card hidden" role="region" aria-label="Select face to enroll">
+          <div class="panel-head">
+            <strong id="reg-picker-title">Multiple faces detected — select the right face</strong>
+            <button type="button" id="reg-picker-cancel-btn" class="btn btn-ghost btn-sm">Dismiss</button>
+          </div>
+          <p id="reg-picker-hint" class="muted small-copy">Click the face that belongs to this person, or dismiss and capture a single-face frame.</p>
+          <img id="reg-picker-preview" class="face-picker-preview" alt="Numbered detected faces preview" />
+          <div id="reg-picker-grid" class="face-picker-grid"></div>
+        </div>
 
         <div>
           <div class="panel-head">

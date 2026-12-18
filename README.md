@@ -1,266 +1,182 @@
-# SCRFD-on-Edge — Adaptive-Precision Face Recognition on RK3588
+# SCRFD-on-Edge — Local Multi-Face Recognition Console for Orange Pi 5 Pro
 
 [![CI (CPU Unit Tests)](https://github.com/muhammadmahadazher/SCRFD-on-edge/actions/workflows/ci.yml/badge.svg)](https://github.com/muhammadmahadazher/SCRFD-on-edge/actions/workflows/ci.yml)
 ![Target](https://img.shields.io/badge/Hardware-Orange%20Pi%205%20Pro%20(RK3588S)-orange)
-![Runtime](https://img.shields.io/badge/RKNN%20Lite2-2.3.2%20%7C%20RKNPU%200.9.8-blue)
+![Demo Path](https://img.shields.io/badge/Supported%20Demo-CPU%20ONNX%20FP32%20(6T%20Det%20%2F%204T%20Emb)-5AA7FF)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB)
-![License](https://img.shields.io/badge/License-Apache%202.0-green)
+![License](https://img.shields.io/badge/License-Apache%202.0-22C55E)
 
-Edge-first face detection and recognition pipeline built for the **Orange Pi 5 Pro (Rockchip RK3588S, 6 TOPS NPU, 16 GB RAM)** using **SCRFD-500M with 5 facial landmarks** in both **INT8** and **FP16** precision on Rockchip's RKNPU, paired with a planned **face embedding + CPU FAISS 1:N gallery** backend.
+An offline, local-first **real-time face detection, tracking, and multi-person recognition console** running on the **Orange Pi 5 Pro (RK3588S, CPU-only supported demo path)**. Everything—video ingest, **SCRFD-500M** detection, 5-point similarity alignment, **ArcFace MobileFaceNet** embeddings, **FAISS** 1:N search, SQLite registry, and the dark HTTPS operator web console—runs locally on the board with zero cloud dependencies.
 
----
-
-## Research Question: Landmark-Guided Adaptive FP16 Retries
-
-On edge NPUs, **INT8 quantization** cuts inference latency and memory bandwidth compared to FP16, and performs nearly identically to FP32 on clear frontal faces. However, under hard edge conditions (small faces, off-angle pose, motion blur, or partial occlusion), INT8 quantization noise can degrade **five-point facial landmark geometry**—which directly corrupts downstream affine face alignment and cosine similarity in the embedding space.
-
-> **Core hypothesis:** By running **SCRFD-500M INT8** as the fast default and triggering a selective **SCRFD-500M FP16 retry** only when detection confidence or five-landmark geometric consistency indicates uncertainty, an edge device can approach **FP16 alignment accuracy** at near-**INT8 average latency**.
+![SCRFD-on-Edge Operator Console running on 720p public test footage with two matched identities and one Unknown track](docs/assets/operator-console-preview.png)
+*Sanitized preview captured in Chromium (`1440×900`) on public native-720p conference footage: two enrolled identities matched live in green, one unenrolled person clearly held as `Unknown` in amber.*
 
 ---
 
-## System Architecture
+## Pipeline Overview
 
 ```mermaid
 flowchart LR
-    A["Smartphone Video Stream<br/>(RTSP / HTTP)<br/><i>Planned — NOT TESTED</i>"] --> B["Letterbox 640x640<br/>BGR->RGB Preprocess<br/><b>Implemented (Phase 1)</b>"]
-    B --> C["SCRFD-500M INT8<br/>RK3588 NPU<br/><b>PASS (42.3 ms)</b>"]
-    C --> D{"Landmark-Guided<br/>Retry Policy<br/><i>Planned (Phase 4)</i>"}
-    D -- "Low conf / unstable 5-kps" --> E["SCRFD-500M FP16<br/>RK3588 NPU<br/><b>PASS (58.0 ms)</b>"]
-    D -- "High quality" --> F["5-Point Similarity<br/>Face Alignment (112x112)<br/><b>PASS (0.34–0.95 ms)</b>"]
-    E --> F
-    F --> G["ArcFace Embedding<br/>(w600k_mbf.onnx, CPU)<br/><b>PASS (~19 ms, 512-D)</b>"]
-    G --> H["CPU FAISS 1:N Gallery<br/>(512-D IndexFlatIP)<br/><i>Smoke-tested Phase 0;<br/>Integration Planned</i>"]
+    A["Phone / LAN Camera<br/>(DroidCam HTTP MJPEG / RTSP)"] --> B["Bounded Latest-Frame<br/>Capture Queue"]
+    B --> C["SCRFD-500M CPU ONNX<br/>640×384 · 6 Threads"]
+    C --> D["IoU Tracker &<br/>Crossing-Safe Cache"]
+    D --> E["5-Point Similarity<br/>Align (112×112)"]
+    E --> F["ArcFace MobileFaceNet<br/>w600k_mbf · 4 Threads"]
+    F --> G["Local FAISS IndexFlatIP<br/>+ SQLite Registry"]
+    G --> H["HTTPS Live Monitor<br/>& Operator Console"]
 ```
 
----
-
-## Milestone & Hardware Readiness Status
-
-| Milestone / Component | Status | Evidence / Notes |
-| --- | --- | --- |
-| **Phase 0 — Board & Environment** | **PASS** | Orange Pi 5 Pro (RK3588S), Armbian Resolute, kernel `6.1.172-vendor-rk35xx`, isolated Python `3.12.16`, OpenCV `5.1.0`, ONNX Runtime `1.32.0`, FAISS `1.16.0`, RKNN Lite2 `2.3.2` + RKNPU `0.9.8` |
-| **Phase 0 — RKNN NPU Smoke Test (MobileNetV2)** | **PASS** | Official `mobilenet_v2_for_rk3588.rknn` (`v2.3.2`); `224×224` mean `13.41 ms` (`NPU_CORE_0`), Top-1 `[155] Shih-Tzu` |
-| **Phase 1 — SCRFD-500M ONNX CPU Reference** | **PASS** | Fixed `640×640` `det_500m.onnx`; 1 face (`0.8011`) on positive image, `0` on negative image |
-| **Phase 1 — SCRFD-500M RKNN INT8 (On-Board)** | **PASS** | RK3588 `NPU_CORE_0`: `IoU=0.9866` vs ONNX, mean landmark diff `0.661 px`, `0` false positives on negative image |
-| **Phase 1 — SCRFD-500M RKNN FP16 (On-Board)** | **PASS** | RK3588 `NPU_CORE_0`: `IoU=0.9994` vs ONNX, mean landmark diff `0.028 px`, `0` false positives on negative image |
-| **Phase 1 — CPU Unit Tests & PR CI** | **PASS** | Synthetic pytest checks (decoding, remapping, confidence filter, NMS, 5-landmark order, image & video CLI) |
-| **Phase 2 — Prerecorded Demo Stills (`sample_face.png` / `sample_no_face.png`)** | **PASS** | Both INT8 (`0.8001`) and FP16 (`0.7993`) verified box + 5 landmarks on face sample and `0` detections on control |
-| **Phase 2 — Prerecorded MP4 (`demo_input.mp4`, 288 frames)** | **PASS** | INT8 `20.13 FPS` (`41.18 ms` med / `43.50 ms` p95), FP16 `15.73 FPS` (`57.73 ms` med / `58.04 ms` p95); `96/96` normal, `96/96` dimmed, `0/96` no-face |
-| **Phase 3 — 5-Landmark Alignment & CPU Embeddings (`w600k_mbf.onnx`)** | **PASS** | `sample_face.png` INT8 vs FP16 cosine **`0.9982`**, `sample_no_face.png` `0` embeddings; `demo_input.mp4` paired cosine `0.9951–0.9984` (consistency check); 23 CPU tests passing |
-| **Live CPU Web App (`main`)** | **PASS** | FastAPI + SQLite + CPU FAISS 1:N (`640×384`, 4T CPU FP32, cadence `3`, `0.45` WIDER knee, gated CLAHE, bounded `2.5G` retry + `Quality Mode`); `20.17 FPS` physical Honor X9D (PR #5 `df45d4b`) and `19.83 FPS` Phase 6 720p streamed replay (`180s`, HTTPS preview) |
-| **Phase 4 — NPU Adaptive INT8→FP16 Retry Experiment (PR #4)** | **PENDING (PR #4)** | RK3588 NPU INT8→FP16 adaptive-retry experiment and hardware validation gate remain isolated in PR #4 |
+- **Supported Demo Path (CPU-Only, Ready Today):** ONNX Runtime FP32 with spinning disabled (`allow_spinning=0`), **6 threads** for `SCRFD-500M` (`640×384`) and **4 threads** for `w600k_mbf`, live per-track refresh cadence `3`, crossing/reacquisition cache invalidation, gated low-light CLAHE, and optional rate-capped `SCRFD-2.5G` retry. No RKNN NPU driver or kernel patch is required.
 
 ---
 
-## Measured On-Board Performance (Orange Pi 5 Pro, RK3588S)
+## One-Time Setup & Double-Click Desktop Launcher (`"Start SCRFD"`)
 
-### Phase 1 — SCRFD-500M (640×640, 5 Landmarks, `NPU_CORE_0`)
-
-Measured on `rknn_retinaface_test.jpg` (`640×427`) and `dog_no_face.jpg` (`224×224`, negative control) using `scripts/run_scrfd.py` with `librknnrt 2.3.2` and RKNPU driver `0.9.8` after warm-up:
-
-| Backend / Precision | Positive Score | vs ONNX Box IoU | vs ONNX 5-KPS Error (mean / max) | Negative Detections | Model Inference Mean (ms) | Full Pipeline Mean (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ONNX CPU (`onnxruntime 1.32.0`)** | `0.8011` | `1.0000` (ref) | `0.000 / 0.000 px` | `0` | `146.98` *(median `162.74`)* | `146.27` *(median `179.92`)* |
-| **RKNN INT8 (`NPU_CORE_0`)** | `0.7980` | `0.9866` | `0.661 / 0.948 px` | `0` | **`42.30`** *(median `41.74`)* | **`51.30`** *(median `50.09`)* |
-| **RKNN FP16 (`NPU_CORE_0`)** | `0.8013` | `0.9994` | `0.028 / 0.045 px` | `0` | **`57.98`** *(median `57.88`)* | **`64.78`** *(median `63.81`)* |
-
-*Full pipeline latency covers letterbox resize, BGR→RGB preprocessing, model inference, 9-head SCRFD decoding, NMS, and coordinate remapping back to original image pixels.*
-
-### Phase 2 — Prerecorded Demo Video (`demo_input.mp4`, 640×480, Source `24.0 FPS`, 288 Frames, `NPU_CORE_0`)
-
-Run with identical thresholds (`conf=0.50`, `nms=0.40`), `core_mask=0`, `warmup=3`, and `frame_step=1` (all `288` frames: `normal` `0–95`, `dimmed` `96–191`, `no_face` `192–287`):
-
-| Precision | Source FPS | Measured Processing FPS (Full / Detector-Only) | Detector Latency (Med / p95 ms) | Full Pipeline Latency (Med / p95 ms) | `normal` (`0–95`) | `dimmed` (`96–191`) | `no_face` (`192–287`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RKNN INT8** | `24.0` | **`20.13`** / `24.73` | **`41.18`** / **`43.50`** | `49.98` / `58.89` | `96/96` (`0.8222`) | `96/96` (`0.7899`) | `0/96` |
-| **RKNN FP16** | `24.0` | **`15.73`** / `17.23` | **`57.73`** / **`58.04`** | `63.16` / `65.73` | `96/96` (`0.8223`) | `96/96` (`0.7892`) | `0/96` |
-
-*Source FPS (`24.0`) is the container playback rate of `demo_input.mp4` and is reported separately from measured on-board processing FPS.*
-
-### Phase 3 — Alignment & Embedding Cross-Precision Consistency (`w600k_mbf.onnx` CPU)
-
-Cross-precision consistency check comparing L2-normalized 512-D ArcFace embeddings (`w600k_mbf.onnx` on `CPUExecutionProvider`, `112×112` RGB `(x - 127.5) / 127.5`) produced from INT8- vs FP16-aligned crops on the Orange Pi 5 Pro (`NPU_CORE_0`, `conf=0.50`, `nms=0.40`):
-
-| Input | Paired Frames / Embeddings | Paired Cosine Similarity (INT8 vs FP16) | 5-KPS Delta (mean / max) | Alignment Latency (Median) | CPU Embedding Latency (Median) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `sample_face.png` (10 runs) | `1` INT8 / `1` FP16 | **`0.998204`** | `0.245 / 0.424 px` | `0.946–0.955 ms` | `18.739–19.041 ms` |
-| `sample_no_face.png` (control) | `0` INT8 / `0` FP16 | `N/A` (no-face **PASS**) | — | — | — |
-| `demo_input.mp4` `normal` (`0, 32, 64, 95`) | `4 / 4` paired | min `0.995143` · med **`0.997724`** · max `0.998386` | `0.260–0.420 px` | `0.341 ms` *(all video)* | `19.933 ms` *(all video)* |
-| `demo_input.mp4` `dimmed` (`96, 128, 160, 191`) | `4 / 4` paired | min `0.995512` · med **`0.996795`** · max `0.997707` | `0.398–0.507 px` | *(included above)* | *(included above)* |
-| `demo_input.mp4` `no_face` (`200, 240, 280`) | `0` INT8 / `0` FP16 | `N/A` (no-face **PASS**) | — | — | — |
-
-*Note: Because `demo_input.mp4` applies synthetic zoom/dimming to one public-domain photograph, these paired cosine similarities measure cross-precision pipeline consistency between INT8 and FP16 detectors rather than multi-identity recognition accuracy.*
-
-### Phase 0 — MobileNetV2 NPU Smoke Test (Separate Baseline)
-
-Recorded separately during Phase 0 bring-up (`mobilenet_v2_for_rk3588.rknn`, `NPU_CORE_0`, 2 warm-up + 10 timed runs):
-- `1×3×224×224`: mean **`13.41 ms`** (median `13.06 ms`, Top-1 `[155] Shih-Tzu`)
-- `1×3×160×160`: mean **`8.43 ms`** (median `8.48 ms`)
-- `1×3×256×256`: mean **`17.42 ms`** (median `17.44 ms`)
-
----
-
-## Quick Start
-
-### 1. Run CPU-Only Unit Tests (Any Machine, No Hardware or Weights Needed)
+### 1. Install Dependencies & Local Models
 
 ```bash
 git clone https://github.com/muhammadmahadazher/SCRFD-on-edge.git
 cd SCRFD-on-edge
-python3 -m venv .venv-test && source .venv-test/bin/activate
-pip install -e ".[dev]"
-pytest -v
+
+# Create Python 3.12 virtualenv with FastAPI, ONNX Runtime CPU, OpenCV, and FAISS
+python3.12 -m venv .venv-app
+.venv-app/bin/pip install -e ".[webapp,onnx]"
 ```
 
-### 2. Supply Permitted Models Locally
+Place the permitted ONNX weights locally under `./models/` (gitignored; see [docs/MODEL_PROVENANCE.md](docs/MODEL_PROVENANCE.md) for exact hashes and export steps):
+- `models/scrfd_500m_bnkps_640x384.onnx` *(required for default Standard preset)*
+- `models/w600k_mbf.onnx` *(required ArcFace MobileFaceNet embedder)*
+- `models/scrfd_2.5g_bnkps_640x384.onnx` *(optional: enables bounded 2nd-pass retry & Quality Mode)*
 
-Weights and compiled `.rknn` files are excluded from Git. Follow [docs/MODEL_PROVENANCE.md](docs/MODEL_PROVENANCE.md) to fetch InsightFace `det_500m.onnx` (`buffalo_sc.zip`, `v0.7`) and export both `scrfd_500m_bnkps_int8_rk3588.rknn` and `scrfd_500m_bnkps_fp16_rk3588.rknn` from the same fixed `640×640` ONNX using `scripts/convert_scrfd_rknn.py` in an isolated `rknn-toolkit2==2.3.2` environment.
-
-### 3. Run SCRFD-500M on the Orange Pi 5 Pro
-
-Using your board's Python 3.12 runtime environment (`~/cv-project/.venv` with `rknn-toolkit-lite2==2.3.2` and `librknnrt 2.3.2`):
+### 2. Create the Local Admin Account & Install `"Start SCRFD"`
 
 ```bash
-# INT8 on RK3588 NPU core 0
-~/cv-project/.venv/bin/python scripts/run_scrfd.py \
-  --precision int8 \
-  --model models/scrfd_500m_bnkps_int8_rk3588.rknn \
-  --image path/to/face.jpg \
-  --output outputs/face_int8.jpg \
-  --json-out outputs/face_int8.json \
-  --warmup 3 --runs 20 --core-mask 0
+# Bootstrap the first local admin account (stored in ~/.local/share/scrfd-on-edge by default)
+PYTHONPATH=src .venv-app/bin/python scripts/run_webapp.py bootstrap-admin \
+  --data-dir "$HOME/.local/share/scrfd-on-edge" \
+  --username admin
 
-# FP16 on RK3588 NPU core 0
-~/cv-project/.venv/bin/python scripts/run_scrfd.py \
-  --precision fp16 \
-  --model models/scrfd_500m_bnkps_fp16_rk3588.rknn \
-  --image path/to/face.jpg \
-  --output outputs/face_fp16.jpg \
-  --json-out outputs/face_fp16.json \
-  --warmup 3 --runs 20 --core-mask 0
-
-# ONNX CPU reference
-~/cv-project/.venv/bin/python scripts/run_scrfd.py \
-  --precision onnx \
-  --model models/scrfd_500m_bnkps_640x640.onnx \
-  --image path/to/face.jpg \
-  --output outputs/face_onnx.jpg
-
-# Local MP4 video (INT8 or FP16) with per-segment metrics
-~/cv-project/.venv/bin/python scripts/run_scrfd.py \
-  --precision int8 \
-  --model models/scrfd_500m_bnkps_int8_rk3588.rknn \
-  --video demo_pack/demo_input.mp4 \
-  --conf-thresh 0.50 --nms-thresh 0.40 --core-mask 0 --warmup 3 --frame-step 1 \
-  --segments "normal:0-95,dimmed:96-191,no_face:192-287" \
-  --output outputs/demo_int8.mp4 \
-  --json-out outputs/demo_int8.json
-
-# Phase 3: INT8 vs FP16 alignment & CPU ArcFace embedding consistency check
-~/cv-project/.venv/bin/python scripts/compare_embeddings.py \
-  --int8-model models/scrfd_500m_bnkps_int8_rk3588.rknn \
-  --fp16-model models/scrfd_500m_bnkps_fp16_rk3588.rknn \
-  --embed-model models/w600k_mbf.onnx \
-  --face-image demo_pack/sample_face.png \
-  --no-face-image demo_pack/sample_no_face.png \
-  --video demo_pack/demo_input.mp4 \
-  --crops-dir outputs/phase3/crops \
-  --json-out outputs/phase3/consistency_report.json
+# Install the double-click "Start SCRFD" desktop shortcut & applications menu entry
+bash scripts/install_desktop_launcher.sh
 ```
+
+> **One-time GNOME desktop step:** On Armbian / Ubuntu GNOME, the first time you see **Start SCRFD** on the desktop, right-click the icon and select **Allow Launching** (or run `gio set "$HOME/Desktop/Start SCRFD.desktop" metadata::trusted true` from a desktop terminal).
+
+### What Double-Clicking **Start SCRFD** Does
+1. Checks if the local HTTPS server (`https://127.0.0.1:8443`) is already running — **a second double-click reuses the running server** without restarting or losing active streams.
+2. Verifies required local ONNX models and pops up an actionable desktop error dialog if any model is missing.
+3. Starts the server in the background while **preserving your existing SQLite database, FAISS gallery, and saved DroidCam sources**, waits until the HTTPS endpoint is ready, and opens the operator console in Chromium (`--allow-insecure-localhost`).
+
+*(You can also launch directly from a terminal with `bash scripts/start_scrfd.sh`.)*
 
 ---
 
-## Repository Layout
+## Live Demo Walkthrough (DroidCam + Multi-Person Enrollment)
 
-```text
-├── .github/workflows/ci.yml      # Pull-request CPU-only pytest workflow
-├── AGENTS.md                     # Branching, PR, CI, and hardware-test policy
-├── docs/MODEL_PROVENANCE.md      # Source SHA-256, conversion config, preprocessing contract
-├── scripts/
-│   ├── compare_embeddings.py     # Phase 3 INT8 vs FP16 alignment & embedding consistency CLI
-│   ├── convert_scrfd_rknn.py     # Fixed 640x640 ONNX + RKNN INT8/FP16 converter
-│   └── run_scrfd.py              # Reproducible single-image & MP4 video CLI entrypoint
-├── src/scrfd_edge/
-│   ├── align.py                  # 5-landmark similarity alignment to 112x112 ArcFace template
-│   ├── backends.py               # ONNX CPU and RKNNLite INT8/FP16 backends
-│   ├── cli.py                    # CLI argument parsing, warm-up, separate timings
-│   ├── consistency.py            # Cross-precision INT8 vs FP16 embedding consistency runner
-│   ├── decoder.py                # Multi-stride box & 5-landmark decoding + NMS
-│   ├── embedder.py               # ArcFace ONNX CPU embedder, L2 norm, cosine similarity
-│   ├── preprocess.py             # Letterbox 640x640 preprocessing & coordinate remap
-│   ├── video.py                  # Local MP4 runner, p95/median timings, segment stats
-│   └── visualize.py              # Box, score, and color-coded 5-landmark drawing
-└── tests/
-    ├── test_phase3.py            # Synthetic CPU tests: alignment, L2 norm, no-face path, CLI
-    └── test_scrfd.py             # Synthetic CPU tests: SCRFD decode, remap, NMS, image/video CLI
-```
+1. **Connect a Phone Camera (DroidCam / IP Webcam):**
+   - Start **DroidCam** on your phone on the same Wi-Fi LAN and note its stream URL (typically `http://<phone-ip>:4747/video`, 720p).
+   - In **Live Monitor**, click **Connect Camera**, give it a name, paste the LAN URL, and save.
+   - Click **Test Connection** (shows detected resolution and latency, or actionable troubleshooting tips if DroidCam/port is unreachable), then click **Start Feed**.
+2. **Register Multiple People While the Feed Stays Live:**
+   - Unenrolled faces appear with a track ID and amber **`Unknown`** badge (or **`Checking`** while collecting initial evidence).
+   - Click **`+ Register Person`** right on the Live Monitor toolbar (no need to stop the feed).
+   - Enter the person's name and click **Capture from Live Stream** (or upload photos / use browser webcam).
+   - **Multi-Face Picker:** If multiple people are visible in the live frame, the console automatically displays a numbered preview (`Face #1`, `Face #2`, …) with aligned face crops so you can click the exact face belonging to that person—or dismiss and capture a single-face frame.
+   - Click **Save & Activate**. The live FAISS gallery hot-reloads immediately without restarting the stream, and the person's green label follows their track right away.
+3. **Add More Samples Later & Verify Offline:**
+   - Open **People** to search registered people, inspect saved aligned crops, or click **`+ Samples`** to add extra angles while streaming.
+   - Open **Photos & Clips** for camera-free photo/MP4 testing, and **Event History** to search and review confirmed or unknown detections.
 
-## Contributing
+---
 
-## Local Web App: Staffed Entry Monitoring & Voluntary Attendance (CPU-Only Ready)
+## Verified On-Board Results (Orange Pi 5 Pro, CPU `6T Det / 4T Emb`)
 
-An isolated local **FastAPI + SQLite + CPU FAISS** web application runs directly from a fresh checkout on CPU without requiring the RK3588 NPU or `rknnlite`. It supports one active LAN camera plus uploaded photos and recorded clips using the unified multi-face recognition pipeline (`SCRFD` → 5-landmark similarity alignment → `ArcFace` CPU ONNX → `FAISS IndexFlatIP`).
+One-person, multi-person, and physical phone tests are reported separately. All runs used the live HTTPS operator console open in Chromium with the default `SCRFD-500M (640×384)` + `w600k_mbf` CPU FP32 configuration (`allow_spinning=0`).
 
-- **Operator Console GUI (served locally from the Pi, zero external CDN dependencies):**
-  - **Live Monitor:** Video-first 16:9 canvas with saved source selector, **Test Connection**, **Start / Stop**, clear automatic reconnect overlay, crisp tracking boxes with track IDs and confirmed names / `Checking` / `Unknown` states, compact in-frame tracks & recent matches rail, and live telemetry (`Displayed FPS`, stream status, `p95` latency, drops).
-  - **People Directory & Guided Registration:** Searchable directory with aligned face thumbnails, 2-step **Register Person** wizard (name -> upload photos, capture from active live stream, or browser webcam -> live face preview, progress bar, and explicit rejection reasons for invalid photos), **+ Samples** flow for existing people, and instant live FAISS hot-reload without restarting the stream.
-  - **Photos, Clips & Event History:** Camera-free photo and recorded clip analysis with interactive annotated keyframes and downloadable MP4 output, plus searchable event history with `Confirm` / `Dismiss` review actions and opt-in snapshots.
-  - **Responsive & Accessible:** Works across laptop (`1440×900`) and phone (`390×844`) viewports with keyboard focus states (`:focus-visible`), `Escape` modal dismissal, and advanced settings tucked cleanly into the admin-only gear icon out of the main operator flow.
-- **Tested Standard preset (default, ~20 FPS):** **CPU ONNX FP32 with worker spinning disabled** (`cpu_onnx_fp32`: `min(6, cpu_count)` threads for SCRFD-500M `640×384` and `4` threads for `w600k_mbf`, measured faster than 4T/4T on RK3588S with Chromium open; `inter_op_num_threads=1`, `session.intra_op.allow_spinning=0`), **`SCRFD-500M` at `640×384`** (`det_conf_thresh=0.45`, `match_thresh=0.45`), **live-only per-track ArcFace refresh cadence `3`** (refreshes immediately on new, reacquired, uncertain, crossing, or gallery-changed tracks), **gated low-light CLAHE** (`mean_luma < 65`), **rate-capped bounded `SCRFD-2.5G` retry** (`<= 2/10` frames), and an asynchronous latest-frame JPEG preview encoder thread.
-- **Additional presets & backends:** **Quality Mode** (`preset="quality"`, standalone `SCRFD-2.5G` `640×384` @ `0.45` + gated CLAHE), **High Sensitivity** (`0.28` detect / conservative `0.52` match), and optional **Mali-G610 MC4 PanVK Vulkan FP16/FP32** with automatic GPU → CPU fallback.
-- **Security & privacy:** Argon2id password hashing, expiring server-side sessions, CSRF headers on all state-changing routes, `admin` vs `operator` RBAC, self-signed LAN HTTPS (`openssl`), admin-configured private LAN-only camera endpoints (credentials masked in API/logs), metadata-only events by default with opt-in retention-bounded snapshots, and local-only storage (`data/`, `models/`, `certs/`, `*.db`, `*.faiss`) excluded from Git.
+### 1. Repeatable 720p @ 20 FPS Replay (Chromium Open, Full HTTPS Pipeline)
 
-### Official WIDER FACE Validation Benchmark (3,226 Images, 4T CPU FP32, Spinning Off)
+| Scenario (1280×720 @ ~20 FPS, `6T det / 4T emb`) | Duration | Displayed FPS (Worker / Effective) | Dropped Frames | Latency (Med / p95) | Time to First Correct Label | Wrong Names / Unenrolled False IDs | Track Swaps |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| **One-Person Doorway** *(3 enrolled walkers + 1 unenrolled)* | `60.1 s` | **`19.87`** / `19.14` | `69 / 1,220` (`5.66%`) | `31.6 / 86.6 ms` | `0.212 s` – `0.586 s` | **`0`** / **`0`** | **`0`** |
+| **Multi-Person (3 Simultaneous Faces)** *(2 enrolled together + crossing + exit/re-entry + 1 unenrolled)* | `29.9 s` | **`15.60`** / `15.56` | `155 / 623` (`24.88%`) | `37.6 / 120.7 ms` | Initial: **`0.548 s`** (both)<br/>Re-entry: **`0.161 s`** (both) | **`0`** / **`0`** | `1` IoU ID swap during full 2D overlap (**`0`** identity swaps)* |
 
-Measured on the Orange Pi 5 Pro using `scripts/benchmark_widerface.py` (matching official `eval_tools/evaluation.m` ignore rules; weights & datasets kept strictly local, provenance in [docs/MODEL_PROVENANCE.md](docs/MODEL_PROVENANCE.md)):
+*\*When the two enrolled people passed directly through each other (`100%` 2D box overlap), the pure-IoU tracker swapped their numeric track ID once; the crossing-invalidation guard immediately cleared cached labels and re-embedded both faces on separation, resulting in **`0` wrong names** and **`0` identity swaps**.*
 
-| Detector & Shape | Infer Med / p95 (ms) | Easy AP | Medium AP | Hard AP | Easy Recall @ 0.05 FPPI | Medium Recall @ 0.05 FPPI | Hard Recall @ 0.05 FPPI | Medium Recall @ 0.25 FPPI (`conf`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SCRFD 500M `640×384`** (default) | **31.99 / 43.41** | 0.8932 | 0.8601 | 0.6172 | 0.7905 | 0.7060 | 0.3793 | 0.7808 (`0.456`) |
-| **SCRFD 500M `640×640`** (paper ref) | 31.56 / 57.24 | 0.9080 | 0.8829 | 0.6914 | 0.8040 | 0.7332 | 0.4160 | 0.8119 (`0.455`) |
-| **SCRFD 2.5G `640×384`** (Quality Mode / 2nd pass) | **50.49 / 55.75** | **0.9301** | **0.9023** | **0.6993** | **0.8511** | **0.7771** | **0.4410** | **0.8415** (`0.450`) |
-| **SCRFD 2.5G `640×640`** (paper ref) | 84.14 / 94.35 | 0.9376 | 0.9190 | 0.7690 | 0.8565 | 0.7982 | 0.4842 | 0.8652 (`0.448`) |
-| **SCRFD 10G `640×384`** (reference) | 164.56 / 170.62 | **0.9487** | **0.9273** | **0.7676** | **0.8885** | **0.8236** | **0.4838** | **0.8832** (`0.459`) |
+### 2. Workflow, UI, Reconnect & Launcher Verification (Pi + Real Chromium)
 
-### Live Streaming Performance (Orange Pi 5 Pro, 720p Feed + Active HTTPS Preview)
+| Check | Result | Details |
+| --- | --- | --- |
+| **Desktop (`1440×900`) & Phone (`390×844`) UI** | **PASS** | `#0B1220` / `#152238` / `#E6EDF7` / `#5AA7FF` dark palette, `390/390 px` mobile zero horizontal overflow, **`0`** console errors, **`0`** HTTP `>=400` responses |
+| **Live Multi-Face Enrollment & `+ Samples`** | **PASS** | Enrolled 2 people via Live Multi-Face Picker + added extra sample while stream stayed active (0 restarts; instant FAISS hot-reload) |
+| **Automatic Stream Reconnect** | **PASS** | Stream drop triggered amber `Reconnecting` state and recovered automatically to `Connected` (`reconnect_count=2`) |
+| **Launcher Reuse & Restart Persistence** | **PASS** | `scripts/start_scrfd.sh` started server (`pid=11649`), 2nd launch reused exact same PID, and all people, sample crops, FAISS embeddings, and saved cameras persisted across restart |
 
-Physical-phone capture and controlled streamed-replay results are reported separately:
+### 3. Physical Honor X9D DroidCam Live Acceptance
 
-| Test Harness & Mode (`1280×720`, `640×384`, 4T CPU FP32, cadence `3`) | Duration | Incoming FPS | Unique Processed FPS | Unique Displayed FPS (HTTPS) | Drop Rate | Total Med / p95 (ms) | Retry Rate | SoC Temp (Med / Peak) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Physical Honor X9D DroidCam** — PR #5 baseline (`df45d4b`, `500M @ 0.50`) | 151.0 s | 20.41 | **20.17** | **20.16** (`3,045` f, `0` err) | 1.17% | 31.6–62.0 ms p95 | 0.0% | 56.4 / 60.1 °C |
-| **Streamed 720p Replay** — Phase 6 Standard (`500M @ 0.45`, CLAHE, bounded `2.5G`) | 180.1 s | 20.01 | **19.83** | **19.84** (`3,572` f, `0` err) | **0.83%** | **30.0 / 83.3 ms** | **0.87%** | **62.8 / 65.6 °C** |
-| **Streamed 720p Replay** — Phase 6 Quality Mode (`SCRFD 2.5G @ 0.45`, CLAHE) | 60.1 s | 20.01 | **14.78** | **14.80** (`889` f, `0` err) | 26.12% | 56.3 / 106.8 ms | 0.0% | 79.5 / 82.2 °C |
+| Physical Phone Run (`1280×720` DroidCam → Pi HTTPS Console) | Duration | Displayed FPS (Worker / Effective) | Dropped Frames | Latency (Med / p95) | Time to First Correct Label | Wrong Names / Errors |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| **PR #9 Sequential Volunteers Baseline (`f094a9a`, merged at `766f91f`)** | `60.0 s` | **`19.40`** / `19.25` | `50 / 1,206` (`4.15%`) | `32.4 / 69.1 ms` | **`0.149 s`** clean re-entry overlay (`0.934 s` DOM) | **`0`** wrong names, **`0`** preview errors |
+| **Release Multi-Person Physical Acceptance + Desktop Double-Click** | *Pending* | *Pending physical volunteers & desktop double-click check before merge* | — | — | — | — |
 
-*Note: Physical-phone live validation on the consolidated Phase 6 Standard/Quality presets is currently pending; the `20.17 FPS` row reflects the verified PR #5 (`df45d4b`) physical Honor X9D soak, and the `19.83 FPS` / `14.78 FPS` rows reflect the Phase 6 720p `20.01 FPS` local HTTP MJPEG streamed replay through the full HTTPS server.*
+---
 
-### Setup & Launch (Fresh Checkout, CPU-Only — No NPU Required)
+## Research Benchmarks & Experimental Branches
+
+### Official WIDER FACE Validation Benchmark (3,226 Images, Orange Pi 5 Pro CPU FP32)
+
+Evaluated via `scripts/benchmark_widerface.py` using official `eval_tools/evaluation.m` ignore rules (`4T` CPU, spinning disabled):
+
+| Detector & Input Shape | Infer Med / p95 (ms) | Easy AP | Medium AP | Hard AP | Medium Recall @ 0.25 FPPI (`conf`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **SCRFD-500M `640×384`** *(Standard default)* | **32.0 / 43.4** | `0.8932` | `0.8601` | `0.6172` | `0.7808` (`0.456`) |
+| **SCRFD-500M `640×640`** *(reference)* | `31.6 / 57.2` | `0.9080` | `0.8829` | `0.6914` | `0.8119` (`0.455`) |
+| **SCRFD-2.5G `640×384`** *(Quality Mode / retry)* | **50.5 / 55.8** | `0.9301` | `0.9023` | `0.6993` | `0.8415` (`0.450`) |
+| **SCRFD-10G `640×384`** *(reference)* | `164.6 / 170.6` | `0.9487` | `0.9273` | `0.7676` | `0.8832` (`0.459`) |
+
+*Earlier Phase 1–3 RK3588 single-core (`NPU_CORE_0`) bring-up benchmarks measured `SCRFD-500M 640×640` at `42.3 ms` (INT8) / `58.0 ms` (FP16) with `0.9951–0.9984` paired INT8-vs-FP16 ArcFace cosine consistency.*
+
+### RK3588 NPU Adaptive Retry Experiment (PR #4 — Draft / Blocked on Hardware)
+
+- **Current Status:** **Draft (`feat/phase4-faiss-adaptive-retry`, PR #4)** — kept **out of the supported CPU demo setup**.
+- **Verified:** All CPU unit tests (`30 passed`) and hosted GitHub Actions CI pass.
+- **Hardware Blocker:** On-board 4-mode RKNN validation (`INT8`, `FP16`, `Adaptive`, `CPU`) is currently blocked on the board's NPU voltage regulator: the RK3588 kernel logs `rk860-regulator 2-0042: Failed to get chip ID!` leaving `platform fdab0000.npu: deferred probe pending` (sysfs rebind returns `-EIO` / `-ENXIO`, so `/dev/dri/renderD*` RKNPU does not enumerate). PR #4 remains open in draft until hardware NPU access is restored.
+
+### Occlusion Robustness Research Track (PR #8 — Separate Draft)
+
+- **PR #8 (`feat/occlusion-robustness-50pct`)** explores 0–50% controlled-occlusion benchmarks, token-bucket recognition scheduling, landmark alignment diagnostics, and optional R50/FROM second-opinion studies. It remains intentionally separate from this demo release.
+
+---
+
+## Development & CPU Unit Tests
+
+Run the entire CPU-only test suite on any Linux/macOS/Windows machine (no hardware or model weights needed):
 
 ```bash
-# 1. Create isolated Python 3.12 virtualenv and install webapp + ONNX CPU + FAISS
-python3.12 -m venv .venv-app
-.venv-app/bin/pip install -e ".[webapp,onnx]"
-
-# 2. Place local models under ./models/ (gitignored; see docs/MODEL_PROVENANCE.md):
-#    - scrfd_500m_bnkps_640x384.onnx (required for default 640x384 Standard preset)
-#    - scrfd_500m_bnkps_640x640.onnx (fallback / square reference)
-#    - scrfd_2.5g_bnkps_640x384.onnx (optional; enables bounded 2nd-pass retry & Quality Mode)
-#    - w600k_mbf.onnx (ArcFace MobileFaceNet CPU embedder)
-
-# 3. Bootstrap the first local admin account (local shell only)
-.venv-app/bin/python scripts/run_webapp.py bootstrap-admin --username admin
-
-# 4. Generate a self-signed LAN HTTPS certificate (auto-generated on serve if omitted)
-.venv-app/bin/python scripts/run_webapp.py generate-cert
-
-# 5. Start the HTTPS server on the LAN (default port 8443)
-.venv-app/bin/python scripts/run_webapp.py serve --host 0.0.0.0 --port 8443
+python3 -m venv .venv-test && source .venv-test/bin/activate
+pip install -e ".[dev,webapp]"
+pytest -v
 ```
 
-Connect a LAN camera or Android *DroidCam* / *IP Webcam* feed (`http://<phone-lan-ip>:4747/video` or `/shot.jpg`, or LAN RTSP) directly from **Live Monitor → + Source** or the **Settings (gear icon)** view as an `admin`.
+### Repository Layout
 
-### Pending RK3588 NPU Adaptive-Retry Experiment
+```text
+├── .github/workflows/ci.yml           # Pull-request CPU-only pytest CI
+├── docs/
+│   ├── MODEL_PROVENANCE.md            # Model SHA-256 hashes, licenses, and export steps
+│   └── assets/operator-console-preview.png
+├── scripts/
+│   ├── start_scrfd.sh                 # Double-click launcher (server health, reuse, Chromium)
+│   ├── install_desktop_launcher.sh    # Installs "Start SCRFD" desktop & menu entries
+│   ├── run_webapp.py                  # Webapp CLI (bootstrap-admin, create-user, serve)
+│   ├── benchmark_widerface.py         # Reproducible WIDER FACE validation benchmark
+│   └── run_scrfd.py                   # Standalone image & MP4 CLI
+├── src/scrfd_edge/
+│   ├── webapp/                        # FastAPI backend, SQLite DB, FAISS gallery, live worker & dark UI
+│   ├── align.py, decoder.py, embedder.py, gallery.py, tracking.py, preprocess.py, backends.py
+└── tests/                             # 42 synthetic CPU unit & integration tests
+```
 
-The Phase 4 RK3588 NPU INT8→FP16 adaptive-retry experiment (`scripts/run_adaptive_benchmark.py`, `src/scrfd_edge/adaptive.py`) and its hardware validation gate remain isolated in **PR #4** (`feat/phase4-faiss-adaptive-retry`).
+## Security & Local Privacy
 
-See [AGENTS.md](AGENTS.md) for the required PR, CI, and Orange Pi hardware verification workflow.
+- All data (`data/`, `models/`, `certs/`, `*.db`, `*.faiss`, recordings) stays strictly local and is excluded from Git.
+- Operator accounts use Argon2id password hashing, expiring server-side sessions, CSRF protection, `admin` vs `operator` RBAC, LAN-only camera URL validation, and self-signed HTTPS (`openssl`). Events default to metadata-only (snapshots are opt-in with retention limits).
