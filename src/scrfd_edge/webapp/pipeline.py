@@ -129,6 +129,7 @@ class FaceResult:
     landmark_instability: float | None = None
     embedding_fresh: bool = True
     refresh_reason: str = "every_frame"
+    display_state: str = "unknown"  # "match" | "checking" | "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +138,7 @@ class FaceResult:
             "landmarks": [[round(float(x), 2), round(float(y), 2)] for x, y in self.landmarks],
             "det_score": round(float(self.det_score), 4),
             "outcome": self.outcome,
+            "display_state": self.display_state,
             "label": self.label,
             "person_id": self.person_id,
             "match_score": round(float(self.match_score), 4) if self.match_score is not None else None,
@@ -354,6 +356,10 @@ class PerTrackTemporalMemory:
         if st is None or st.cached_outcome is None or st.cached_label is None:
             return None
         return (st.cached_outcome, st.cached_label, st.cached_person_id, st.cached_match_score)
+
+    def get_fresh_confirmation_count(self, track_id: int) -> int:
+        st = self._tracks.get(track_id)
+        return int(st.fresh_confirmation_count) if st is not None else 0
 
     def update_fresh_identity(
         self,
@@ -900,13 +906,19 @@ class RecognitionPipeline:
         conf_thresh: float = 0.50,
         nms_thresh: float = 0.40,
     ) -> tuple[Detection, np.ndarray, np.ndarray]:
-        """Require exactly ONE face for enrollment; reject 0 or >1 faces explicitly."""
+        """Require exactly ONE clear face for enrollment; reject 0, >1, or tiny faces explicitly."""
         dets, _, _ = self.detect_faces(bgr_image, conf_thresh=conf_thresh, nms_thresh=nms_thresh)
         if len(dets) == 0:
-            raise ValueError("No face detected in enrollment image.")
+            raise ValueError("No face detected in enrollment image. Ensure the face is clearly visible and well-lit.")
         if len(dets) > 1:
             raise ValueError(f"Multiple faces detected ({len(dets)}); enrollment requires exactly one face.")
         det = dets[0]
+        bw = float(det.bbox[2] - det.bbox[0])
+        bh = float(det.bbox[3] - det.bbox[1])
+        if min(bw, bh) < 24.0:
+            raise ValueError(
+                f"Face is too small ({int(round(bw))}x{int(round(bh))} px); move closer or use a clearer photo."
+            )
         crop, _ = align_face(bgr_image, det.landmarks, image_size=int(self.embedder.input_size[0]))
         with self._embed_lock:
             embedding = self.embedder.embed(crop)
@@ -965,6 +977,13 @@ class RecognitionPipeline:
                 cached = tracker.get_cached_identity(tid)
                 if cached is not None:
                     outcome, label, person_id, match_score = cached
+                    conf_count = tracker.get_fresh_confirmation_count(tid)
+                    if outcome == OUTCOME_MATCH:
+                        d_state = "match"
+                    elif uncertain or conf_count <= 1:
+                        d_state = "checking"
+                    else:
+                        d_state = "unknown"
                     faces.append(
                         FaceResult(
                             track_id=tid,
@@ -979,6 +998,7 @@ class RecognitionPipeline:
                             landmark_instability=instab,
                             embedding_fresh=False,
                             refresh_reason="cached",
+                            display_state=d_state,
                         )
                     )
                     continue
@@ -1016,6 +1036,20 @@ class RecognitionPipeline:
                     match_score=match_score,
                     gallery_version=gallery_ver,
                 )
+                conf_count = tracker.get_fresh_confirmation_count(tid)
+                if outcome == OUTCOME_MATCH:
+                    d_state = "match"
+                elif uncertain or conf_count <= 1:
+                    d_state = "checking"
+                else:
+                    d_state = "unknown"
+            else:
+                if outcome == OUTCOME_MATCH:
+                    d_state = "match"
+                elif uncertain:
+                    d_state = "checking"
+                else:
+                    d_state = "unknown"
 
             faces.append(
                 FaceResult(
@@ -1031,6 +1065,7 @@ class RecognitionPipeline:
                     landmark_instability=instab,
                     embedding_fresh=True,
                     refresh_reason=refresh_reason,
+                    display_state=d_state,
                 )
             )
         embed_total_ms = (time.perf_counter() - t_emb0) * 1000.0
@@ -1060,46 +1095,84 @@ def draw_frame_analysis(
     analysis: FrameAnalysis,
     *,
     header_text: str | None = None,
+    show_header: bool = True,
 ) -> np.ndarray:
-    """Render boxes, 5 landmarks, identity/Unknown labels, track IDs, and backend status onto a frame."""
+    """Render clean tracking boxes, track IDs, confirmed names, Checking/Unknown states, and subtle landmarks."""
     out = bgr_image.copy()
+    h, w = out.shape[:2]
     for face in analysis.faces:
-        x1, y1, x2, y2 = [int(round(v)) for v in face.bbox]
-        if face.outcome == OUTCOME_MATCH and not face.uncertain:
-            color = (60, 210, 90)
-        elif face.uncertain:
-            color = (0, 190, 255)
-        else:
-            color = (50, 90, 240)
+        x1 = max(0, min(w - 1, int(round(face.bbox[0]))))
+        y1 = max(0, min(h - 1, int(round(face.bbox[1]))))
+        x2 = max(x1 + 1, min(w - 1, int(round(face.bbox[2]))))
+        y2 = max(y1 + 1, min(h - 1, int(round(face.bbox[3]))))
 
-        cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+        d_state = face.display_state
+        if d_state == "match" or (face.outcome == OUTCOME_MATCH and not face.uncertain):
+            accent = (129, 185, 16)  # Emerald #10B981
+            text_color = (248, 250, 252)
+            state_label = face.label
+        elif d_state == "checking" or face.uncertain:
+            accent = (11, 158, 245)  # Amber #F59E0B
+            text_color = (15, 23, 42)
+            state_label = "Checking"
+        else:
+            accent = (94, 63, 244)  # Rose #F43F5E
+            text_color = (248, 250, 252)
+            state_label = LABEL_UNKNOWN
+
+        # Clean 2px tracking box with subtle corner ticks
+        cv2.rectangle(out, (x1, y1), (x2, y2), accent, 2, cv2.LINE_AA)
+        clen = max(8, min(18, (x2 - x1) // 5, (y2 - y1) // 5))
+        for cx, cy, dx, dy in (
+            (x1, y1, 1, 1),
+            (x2, y1, -1, 1),
+            (x1, y2, 1, -1),
+            (x2, y2, -1, -1),
+        ):
+            cv2.line(out, (cx, cy), (cx + dx * clen, cy), accent, 3, cv2.LINE_AA)
+            cv2.line(out, (cx, cy), (cx, cy + dy * clen), accent, 3, cv2.LINE_AA)
+
         for lx, ly in face.landmarks:
-            cv2.circle(out, (int(round(lx)), int(round(ly))), 2, (255, 220, 40), -1)
+            cv2.circle(out, (int(round(lx)), int(round(ly))), 2, (235, 242, 255), -1, cv2.LINE_AA)
 
         parts = []
         if face.track_id is not None:
             parts.append(f"#{face.track_id}")
-        parts.append(face.label)
-        if face.uncertain:
-            parts.append("[uncertain]")
-        elif not face.embedding_fresh:
-            parts.append("[cached]")
-        if face.match_score is not None:
-            parts.append(f"sim={face.match_score:.2f}")
-        parts.append(f"det={face.det_score:.2f}")
-        caption = " ".join(parts)
-        ty = max(18, y1 - 8)
-        cv2.putText(out, caption, (x1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(out, caption, (x1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 1, cv2.LINE_AA)
+        parts.append(state_label)
+        if d_state == "match" and face.match_score is not None:
+            parts.append(f"{face.match_score:.2f}")
+        caption = "  ".join(parts)
 
-    if not analysis.faces:
-        cv2.putText(out, LABEL_NO_FACE, (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(out, LABEL_NO_FACE, (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (180, 180, 180), 1, cv2.LINE_AA)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.54
+        thickness = 1
+        (tw, th), baseline = cv2.getTextSize(caption, font, font_scale, thickness)
+        pad_x, pad_y = 8, 5
+        pill_w = tw + pad_x * 2
+        pill_h = th + baseline + pad_y * 2
+        px1 = max(0, min(w - pill_w, x1))
+        py1 = y1 - pill_h - 4 if (y1 - pill_h - 4) >= 4 else min(h - pill_h - 2, y1 + 4)
+        px2 = min(w - 1, px1 + pill_w)
+        py2 = min(h - 1, py1 + pill_h)
 
-    banner = header_text or f"{analysis.backend_used} [{analysis.precision_used}] {analysis.total_ms:.1f}ms"
-    if analysis.fallback_active:
-        banner = f"CPU FALLBACK | {banner}"
-    cv2.rectangle(out, (0, 0), (out.shape[1], 28), (18, 24, 34), -1)
-    bcolor = (0, 190, 255) if analysis.fallback_active else (225, 235, 245)
-    cv2.putText(out, banner, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.52, bcolor, 1, cv2.LINE_AA)
+        cv2.rectangle(out, (px1, py1), (px2, py2), accent, -1)
+        cv2.putText(
+            out,
+            caption,
+            (px1 + pad_x, py1 + pad_y + th),
+            font,
+            font_scale,
+            text_color,
+            thickness,
+            cv2.LINE_AA,
+        )
+
+    if show_header and header_text:
+        banner = header_text
+        if analysis.fallback_active:
+            banner = f"CPU FALLBACK | {banner}"
+        (bw, bh), base = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+        cv2.rectangle(out, (10, 10), (min(w - 10, 10 + bw + 18), 10 + bh + base + 12), (15, 23, 38), -1)
+        bcolor = (11, 158, 245) if analysis.fallback_active else (226, 232, 240)
+        cv2.putText(out, banner, (19, 10 + bh + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.48, bcolor, 1, cv2.LINE_AA)
     return out

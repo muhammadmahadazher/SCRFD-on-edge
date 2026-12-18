@@ -320,7 +320,7 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT p.*, COUNT(s.id) AS sample_count
+                SELECT p.*, COUNT(s.id) AS sample_count, MIN(s.id) AS first_sample_id
                 FROM people p
                 LEFT JOIN enrollment_samples s ON s.person_id = p.id
                 GROUP BY p.id
@@ -328,6 +328,15 @@ class Database:
                 """
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_enrollment_sample(self, person_id: int, sample_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, person_id, image_path, det_score, created_at FROM enrollment_samples "
+                "WHERE id = ? AND person_id = ?",
+                (int(sample_id), int(person_id)),
+            ).fetchone()
+            return dict(row) if row else None
 
     def update_person(
         self,
@@ -567,6 +576,7 @@ class Database:
         source_name: str | None = None,
         outcome: str | None = None,
         review_status: str | None = None,
+        search: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -590,6 +600,10 @@ class Database:
         if review_status:
             clauses.append("review_status = ?")
             params.append(review_status)
+        if search and search.strip():
+            q = f"%{search.strip()}%"
+            clauses.append("(identity_label LIKE ? COLLATE NOCASE OR source_name LIKE ? COLLATE NOCASE)")
+            params.extend([q, q])
 
         sql = (
             f"SELECT * FROM events WHERE {' AND '.join(clauses)} "
