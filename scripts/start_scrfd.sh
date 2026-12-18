@@ -17,6 +17,10 @@ if [[ -n "${SCRFD_DATA_DIR:-}" ]]; then
   DATA_DIR="$SCRFD_DATA_DIR"
 elif [[ -f "$REPO_DIR/data/app.db" ]]; then
   DATA_DIR="$REPO_DIR/data"
+elif [[ -f "${XDG_DATA_HOME:-$HOME/.local/share}/scrfd-on-edge/app.db" ]]; then
+  DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/scrfd-on-edge"
+elif [[ -f "$HOME/SCRFD-on-edge-webapp/data/app.db" ]]; then
+  DATA_DIR="$HOME/SCRFD-on-edge-webapp/data"
 else
   DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/scrfd-on-edge"
 fi
