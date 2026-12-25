@@ -120,6 +120,21 @@ One-person, multi-person, and physical phone tests are reported separately. All 
 
 ---
 
+## Original Contributions & Attribution
+
+To keep scientific attribution clear for academic review:
+
+- **Pretrained Backbone & Official Models (External Prior Work):** Face detection uses pretrained **SCRFD-500M / SCRFD-2.5G** models from Guo et al. (*"Sample and Computation Redistribution for Efficient Face Detection"*, ICLR 2022; [InsightFace SCRFD](https://github.com/deepinsight/insightface/tree/master/detection/scrfd)), paired with pretrained MobileFaceNet ArcFace (`w600k_mbf.onnx`) embeddings and CPU FAISS `IndexFlatIP` nearest-neighbor search.
+- **Our Implemented Edge Engineering Contributions:** End-to-end local Orange Pi 5 Pro CPU deployment (`6T` detector / `4T` embedder FP32 with spinning disabled), bounded latest-frame capture & async JPEG preview streaming, causal IoU tracking with crossing/reacquisition cache invalidation, live hot-reloading SQLite + FAISS registry, double-click `"Start SCRFD"` desktop launcher, and responsive HTTPS operator console with Multi-Face Picker and inline camera URL recovery.
+- **Our Proposed Adaptive Model Selection & Quality-Aware Enrollment Contributions:**
+  1. **Landmark-Aware Adaptive Model Selection (`SCRFD-500M` → `SCRFD-2.5G`, CPU FP32):** Causal read-only provisional track matching (`peek_landmark_instability`) using exact 2D similarity-Procrustes 5-landmark temporal instability $I_t$ inside `BoundedRetryController`. On our 1,250-frame offline evaluation against `SCRFD-10G`/ArcFace model-generated reference pseudo-labels, tuning-calibrated **D (`conf<0.75, I≥0.03`, `147` retries)** recovered `+2` additional reference detections over **C (`conf<0.85`, `167` retries)** (`2,659` vs `2,657` / `2,813`, `0` enrolled ID change). Matched-threshold isolation at identical `conf<0.75` (`C_matched`: `2,658` TPs in `130` retries vs `D`: `2,659` TPs in `147` retries) shows landmark instability alone adds only `+1` detection—so published **Standard (E)** is retained as the default ~20 FPS preset while `D` remains an opt-in research capability.
+  2. **Quality- & Diversity-Aware Multi-Sample Enrollment & Optional Smart Enrollment GUI (`src/scrfd_edge/enrollment_quality.py`, `POST /api/enroll/select-best`):** Six non-neural CV checks (face size, detection confidence, Laplacian sharpness, brightness/contrast, 5-landmark pose, and cosine redundancy `>= 0.90`) adding **`0.40 ms`** median overhead per sample. Across `7` visually verified distinct enrolled + `3` unenrolled identities (`445 + 152` queries, `K = 3`, fixed cosine `>= 0.45`, `0` wrong IDs and `100%` unenrolled rejection across all modes), quality + diversity selection reached **`84.94%` micro / `85.12%` macro** on both mixed-quality and unmodified pools—beating unguided first-3 bursts (`72.13%–72.36%`), 100-trial random sampling (`83.24%–83.44%`, 95% `[76.96%, 85.96%]`), evenly spaced (`84.27%–84.49%`), and macro quality-only (`84.64%`). Integrated into the Register Person modal as optional **Smart Enrollment (`Select Best 3`)** with visual explanations and operator overrides while preserving Manual Enrollment and the Multi-Face Picker.
+- **Remaining Limitations:** On-board RK3588 NPU adaptive INT8/FP16 evaluation remains blocked by a board voltage-regulator probe error (PR #4); Phase 1 video evaluation uses `SCRFD-10G`/ArcFace model-generated reference pseudo-labels (distinct from human-annotated WIDER FACE below).
+
+Full mathematical formulation, ablation tables, budget sweeps, and light-themed publication charts are documented in **[docs/ADAPTIVE_DETECTION_RESULTS.md](docs/ADAPTIVE_DETECTION_RESULTS.md)**.
+
+---
+
 ## Research Benchmarks & Experimental Branches
 
 ### Official WIDER FACE Validation Benchmark (3,226 Images, Orange Pi 5 Pro CPU FP32)
@@ -162,19 +177,29 @@ pytest -v
 ```text
 ├── .github/workflows/ci.yml           # Pull-request CPU-only pytest CI
 ├── docs/
+│   ├── ADAPTIVE_DETECTION_RESULTS.md  # Phase 1 adaptive model selection & Phase 2 enrollment study
 │   ├── MODEL_PROVENANCE.md            # Model SHA-256 hashes, licenses, and export steps
-│   └── assets/operator-console-preview.png
+│   └── assets/                        # Sanitized console preview & publication charts
 ├── scripts/
 │   ├── start_scrfd.sh                 # Double-click launcher (server health, reuse, Chromium)
 │   ├── install_desktop_launcher.sh    # Installs "Start SCRFD" desktop & menu entries
 │   ├── run_webapp.py                  # Webapp CLI (bootstrap-admin, create-user, serve)
+│   ├── benchmark_adaptive_selection.py # Phase 1 five-mode adaptive model-selection benchmark
+│   ├── benchmark_enrollment_quality.py # Phase 2 5-baseline enrollment quality & diversity benchmark
+│   ├── plot_research_charts.py        # Reproducible light-themed publication chart generator
 │   ├── benchmark_widerface.py         # Reproducible WIDER FACE validation benchmark
 │   └── run_scrfd.py                   # Standalone image & MP4 CLI
 ├── src/scrfd_edge/
 │   ├── webapp/                        # FastAPI backend, SQLite DB, FAISS gallery, live worker & dark UI
+│   ├── enrollment_quality.py          # Lightweight CV enrollment quality & cosine-diversity module
 │   ├── align.py, decoder.py, embedder.py, gallery.py, tracking.py, preprocess.py, backends.py
-└── tests/                             # 42 synthetic CPU unit & integration tests
+└── tests/                             # 51 synthetic CPU unit & regression tests
 ```
+
+## References
+
+- **SCRFD:** J. Guo, J. Deng, A. Lattas, and S. Zafeiriou, *"Sample and Computation Redistribution for Efficient Face Detection,"* ICLR 2022 ([arXiv:2105.04714](https://arxiv.org/abs/2105.04714), [InsightFace Official Implementation](https://github.com/deepinsight/insightface/tree/master/detection/scrfd)).
+- **ArcFace:** J. Deng, J. Guo, N. Xue, and S. Zafeiriou, *"ArcFace: Additive Angular Margin Loss for Deep Face Recognition,"* CVPR 2019.
 
 ## Security & Local Privacy
 

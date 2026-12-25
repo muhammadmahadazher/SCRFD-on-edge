@@ -21,6 +21,11 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from ..embedder import ArcFaceOnnxEmbedder, FaceEmbedder
+from ..enrollment_quality import (
+    EnrollmentQualityReport,
+    assess_enrollment_sample,
+    select_and_explain_samples,
+)
 from ..gallery import LABEL_NO_FACE, OUTCOME_NO_FACE
 from .auth import AuthManager, SESSION_COOKIE_NAME
 from .camera_worker import FrameStreamReader, LiveCameraWorker, save_opt_in_snapshot
@@ -106,6 +111,12 @@ class SettingsUpdateRequest(BaseModel):
 class EventReviewRequest(BaseModel):
     review_status: str = Field(pattern="^(confirmed|dismissed|pending)$")
     review_note: str | None = Field(default=None, max_length=500)
+
+
+class SmartEnrollSelectRequest(BaseModel):
+    sample_tokens: list[str] = Field(min_length=1, max_length=20)
+    k: int = Field(default=3, ge=1, le=10)
+    person_id: int | None = None
 
 
 def _encode_jpeg_b64(bgr: np.ndarray, quality: int = 85) -> str:
@@ -230,7 +241,7 @@ def create_app(
     app.state.camera_worker = camera_worker
     app.state.media_out_dir = media_out_dir
 
-    # Bounded in-memory staging cache for previewed enrollment samples (TTL 10 min, scoped to user)
+    # Bounded in-memory staging cache for previewed enrollment samples (TTL 10 min, strictly scoped to session)
     staged_lock = threading.Lock()
     staged_samples: dict[str, dict[str, Any]] = {}
     STAGED_TTL_S = 600.0
@@ -244,32 +255,62 @@ def create_app(
             oldest_k = min(staged_samples, key=lambda k: float(staged_samples[k]["created_at"]))
             staged_samples.pop(oldest_k, None)
 
-    def _stage_enrollment_sample(user_id: int, det_score: float, crop: np.ndarray, emb: np.ndarray) -> str:
+    def _matches_staged_owner(rec: dict[str, Any] | None, user_id: int, session_hash: str) -> bool:
+        return (
+            rec is not None
+            and int(rec["user_id"]) == int(user_id)
+            and str(rec.get("session_hash", "")) == str(session_hash)
+        )
+
+    def _stage_enrollment_sample(
+        user_id: int,
+        session_hash: str,
+        det_score: float,
+        crop: np.ndarray,
+        emb: np.ndarray,
+        quality: EnrollmentQualityReport | None = None,
+    ) -> str:
         tok = uuid.uuid4().hex
         now_ts = time.time()
         with staged_lock:
             _prune_staged_locked(now_ts)
             staged_samples[tok] = {
                 "user_id": int(user_id),
+                "session_hash": str(session_hash),
                 "det_score": float(det_score),
                 "crop": crop.copy(),
                 "embedding": emb.copy(),
+                "quality": quality,
                 "created_at": now_ts,
             }
             _prune_staged_locked(now_ts)
         return tok
 
-    def _pop_staged_samples(user_id: int, tokens: list[str]) -> list[tuple[float, np.ndarray, np.ndarray]]:
+    def _discard_staged_samples(user_id: int, session_hash: str, tokens: Sequence[str]) -> int:
+        removed = 0
+        with staged_lock:
+            for tok in tokens:
+                rec = staged_samples.get(tok)
+                if _matches_staged_owner(rec, user_id, session_hash):
+                    staged_samples.pop(tok, None)
+                    removed += 1
+        return removed
+
+    def _pop_staged_samples(
+        user_id: int,
+        session_hash: str,
+        tokens: list[str],
+    ) -> list[tuple[float, np.ndarray, np.ndarray]]:
         now_ts = time.time()
         with staged_lock:
             _prune_staged_locked(now_ts)
             # Validate all tokens first so multi-sample save stays atomic
             for tok in tokens:
                 rec = staged_samples.get(tok)
-                if rec is None or int(rec["user_id"]) != int(user_id):
+                if not _matches_staged_owner(rec, user_id, session_hash):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="One or more previewed samples expired. Please re-capture or re-upload the sample.",
+                        detail="One or more previewed samples expired or belong to another session. Please re-capture or re-upload the sample.",
                     )
             out: list[tuple[float, np.ndarray, np.ndarray]] = []
             for tok in tokens:
@@ -503,15 +544,46 @@ def create_app(
             raise HTTPException(status_code=404, detail="Sample image file no longer exists.")
         return FileResponse(path=str(img_path), media_type="image/jpeg")
 
+    def _get_staged_embeddings(user_id: int, session_hash: str, tokens: Sequence[str]) -> list[np.ndarray]:
+        now_ts = time.time()
+        out: list[np.ndarray] = []
+        with staged_lock:
+            _prune_staged_locked(now_ts)
+            for tok in tokens:
+                rec = staged_samples.get(tok)
+                if _matches_staged_owner(rec, user_id, session_hash):
+                    out.append(rec["embedding"].copy())
+        return out
+
+    def _collect_reference_embeddings(
+        user_id: int,
+        session_hash: str,
+        person_id: int | None,
+        staged_tokens: Sequence[str],
+    ) -> list[np.ndarray]:
+        refs: list[np.ndarray] = []
+        if person_id is not None:
+            for pid, _name, emb in db.load_active_embeddings():
+                if int(pid) == int(person_id):
+                    refs.append(emb)
+        if staged_tokens:
+            refs.extend(_get_staged_embeddings(user_id, session_hash, staged_tokens))
+        return refs
+
     @app.post("/api/enroll/preview")
     async def enroll_preview(
         request: Request,
         file: UploadFile | None = File(default=None),
         source: str = Form(default="upload"),
         allow_multi_select: bool = Form(default=False),
+        person_id: int | None = Form(default=None),
+        staged_tokens: list[str] = Form(default=[]),
     ) -> dict[str, Any]:
         sess = auth.require_role(request, ("admin",), check_csrf=True)
         settings = db.get_pipeline_settings()
+        ref_embeddings = _collect_reference_embeddings(
+            sess.user_id, sess.token_hash, person_id, staged_tokens
+        )
 
         if source == "live_camera":
             bgr = camera_worker.get_latest_raw_frame()
@@ -540,7 +612,12 @@ def create_app(
                 preview = bgr.copy()
                 out_candidates: list[dict[str, Any]] = []
                 for idx, (det, crop, emb) in enumerate(candidates, start=1):
-                    tok = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb)
+                    q_rep = assess_enrollment_sample(
+                        bgr, det, crop, emb, existing_embeddings=ref_embeddings
+                    )
+                    tok = _stage_enrollment_sample(
+                        sess.user_id, sess.token_hash, float(det.score), crop, emb, quality=q_rep
+                    )
                     bw = int(round(float(det.bbox[2] - det.bbox[0])))
                     bh = int(round(float(det.bbox[3] - det.bbox[1])))
                     x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
@@ -558,6 +635,7 @@ def create_app(
                             "bbox": [round(float(v), 2) for v in det.bbox],
                             "sample_token": tok,
                             "aligned_crop_jpeg": _encode_jpeg_b64(crop),
+                            "quality": q_rep.to_dict(),
                         }
                     )
                 return {
@@ -581,7 +659,12 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
-        sample_token = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb)
+        q_rep = assess_enrollment_sample(
+            bgr, det, crop, emb, existing_embeddings=ref_embeddings
+        )
+        sample_token = _stage_enrollment_sample(
+            sess.user_id, sess.token_hash, float(det.score), crop, emb, quality=q_rep
+        )
         bw = int(round(float(det.bbox[2] - det.bbox[0])))
         bh = int(round(float(det.bbox[3] - det.bbox[1])))
 
@@ -601,6 +684,55 @@ def create_app(
             "sample_token": sample_token,
             "preview_jpeg": _encode_jpeg_b64(preview),
             "aligned_crop_jpeg": _encode_jpeg_b64(crop),
+            "quality": q_rep.to_dict(),
+        }
+
+    @app.post("/api/enroll/select-best")
+    def enroll_select_best(payload: SmartEnrollSelectRequest, request: Request) -> dict[str, Any]:
+        """Smart Enrollment: select top-k quality & diversity-aware staged candidates for current session."""
+        sess = auth.require_role(request, ("admin",), check_csrf=True)
+        unique_tokens: list[str] = []
+        for raw_tok in payload.sample_tokens:
+            t = str(raw_tok).strip()
+            if t and t not in unique_tokens:
+                unique_tokens.append(t)
+        if not unique_tokens:
+            raise HTTPException(status_code=400, detail="Provide at least one staged sample token.")
+
+        now_ts = time.time()
+        candidates: list[tuple[EnrollmentQualityReport, np.ndarray]] = []
+        with staged_lock:
+            _prune_staged_locked(now_ts)
+            for tok in unique_tokens:
+                rec = staged_samples.get(tok)
+                if not _matches_staged_owner(rec, sess.user_id, sess.token_hash):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="One or more candidate samples expired or do not belong to this session.",
+                    )
+                q_rep = rec.get("quality")
+                if not isinstance(q_rep, EnrollmentQualityReport):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Candidate sample is missing server-side quality metrics. Please re-capture.",
+                    )
+                candidates.append((q_rep, rec["embedding"].copy()))
+
+        sel_indices, raw_decisions, sel_stats = select_and_explain_samples(candidates, k=int(payload.k))
+        selected_tokens = [unique_tokens[i] for i in sel_indices]
+        selected_set = set(selected_tokens)
+        unselected_tokens = [t for t in unique_tokens if t not in selected_set]
+        decisions = []
+        for tok, dec in zip(unique_tokens, raw_decisions):
+            decisions.append({"sample_token": tok, **dec})
+
+        return {
+            "k": min(int(payload.k), len(unique_tokens)),
+            "candidate_count": len(unique_tokens),
+            "selected_tokens": selected_tokens,
+            "unselected_tokens": unselected_tokens,
+            "decisions": decisions,
+            "stats": sel_stats,
         }
 
     @app.post("/api/people", status_code=status.HTTP_201_CREATED)
@@ -645,6 +777,7 @@ def create_app(
         files: list[UploadFile] | None = File(default=None),
         source: str = Form(default="upload"),
         sample_tokens: list[str] | None = Form(default=None),
+        discard_tokens: list[str] | None = Form(default=None),
     ) -> dict[str, Any]:
         sess = auth.require_role(request, ("admin",), check_csrf=True)
         person = db.get_person(person_id)
@@ -663,7 +796,7 @@ def create_app(
         # Validate ALL inputs first so multi-sample enrollment stays atomic
         to_persist: list[tuple[float, np.ndarray, np.ndarray]] = []
         if clean_tokens:
-            to_persist.extend(_pop_staged_samples(sess.user_id, clean_tokens))
+            to_persist.extend(_pop_staged_samples(sess.user_id, sess.token_hash, clean_tokens))
         else:
             images: list[tuple[str, np.ndarray]] = []
             if source == "live_camera":
@@ -709,6 +842,10 @@ def create_app(
             added.append(sample)
 
         gallery_store.rebuild_from_db()
+        if discard_tokens:
+            clean_discard = [t.strip() for item in discard_tokens for t in str(item).split(",") if t.strip()]
+            if clean_discard:
+                _discard_staged_samples(sess.user_id, sess.token_hash, clean_discard)
         updated_person = db.get_person(person_id)
         return {
             "person": _decorate_person_public(updated_person) if updated_person else None,
