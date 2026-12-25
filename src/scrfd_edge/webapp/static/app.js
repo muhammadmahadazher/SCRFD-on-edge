@@ -843,14 +843,30 @@ function showFacePicker(sourceLabel, previewJpeg, candidates, message, fromQueue
   document.getElementById("reg-picker-hint").textContent =
     message || "Click the face that belongs to this person, or dismiss and capture a single-face frame.";
   document.getElementById("reg-picker-preview").src = previewJpeg;
-  document.getElementById("reg-picker-grid").innerHTML = candidates.map((c, idx) => `
-    <button type="button" class="face-picker-option" data-pick-candidate="${idx}">
-      <img src="${c.aligned_crop_jpeg}" alt="Candidate face #${c.index}" />
-      <strong>Pick Face #${c.index}</strong>
-      <span class="muted small-copy mono">det ${Number(c.det_score || 0).toFixed(2)} · ${c.face_size_px[0]}×${c.face_size_px[1]}px</span>
-    </button>
-  `).join("");
+  document.getElementById("reg-picker-grid").innerHTML = candidates.map((c, idx) => {
+    const q = c.quality || null;
+    const qBadge = q
+      ? `<span class="pill ${q.status === "good" ? "pill-match" : "pill-warn"}">${escapeHtml(q.headline || "Good sample")}</span>`
+      : "";
+    return `
+      <button type="button" class="face-picker-option" data-pick-candidate="${idx}">
+        <img src="${c.aligned_crop_jpeg}" alt="Candidate face #${c.index}" />
+        <strong>Pick Face #${c.index}</strong>
+        ${qBadge}
+        <span class="muted small-copy mono">det ${Number(c.det_score || 0).toFixed(2)} · ${c.face_size_px[0]}×${c.face_size_px[1]}px</span>
+      </button>
+    `;
+  }).join("");
   document.getElementById("reg-picker-box").classList.remove("hidden");
+}
+
+function appendRegQualityContext(fd) {
+  if (state.reg.personId != null) {
+    fd.append("person_id", String(state.reg.personId));
+  }
+  state.reg.samples
+    .filter((s) => s.status === "valid" && s.token)
+    .forEach((s) => fd.append("staged_tokens", s.token));
 }
 
 async function previewAndStageFile(file, customLabel) {
@@ -863,6 +879,7 @@ async function previewAndStageFile(file, customLabel) {
     crop: null,
     detScore: null,
     sizePx: null,
+    quality: null,
     reason: null,
   };
   state.reg.samples.push(entry);
@@ -871,6 +888,7 @@ async function previewAndStageFile(file, customLabel) {
   const fd = new FormData();
   fd.append("source", "upload");
   fd.append("allow_multi_select", "true");
+  appendRegQualityContext(fd);
   fd.append("file", file, file.name || "capture.jpg");
   try {
     const res = await api("/api/enroll/preview", { method: "POST", body: fd });
@@ -883,6 +901,7 @@ async function previewAndStageFile(file, customLabel) {
       entry.crop = res.aligned_crop_jpeg;
       entry.detScore = res.det_score;
       entry.sizePx = res.face_size_px;
+      entry.quality = res.quality || null;
     }
   } catch (err) {
     entry.status = "rejected";
@@ -901,6 +920,7 @@ async function previewLiveCameraSample() {
     crop: null,
     detScore: null,
     sizePx: null,
+    quality: null,
     reason: null,
   };
   state.reg.samples.push(entry);
@@ -909,6 +929,7 @@ async function previewLiveCameraSample() {
   const fd = new FormData();
   fd.append("source", "live_camera");
   fd.append("allow_multi_select", "true");
+  appendRegQualityContext(fd);
   try {
     const res = await api("/api/enroll/preview", { method: "POST", body: fd });
     if (res.selection_required && Array.isArray(res.candidates) && res.candidates.length > 1) {
@@ -920,6 +941,7 @@ async function previewLiveCameraSample() {
       entry.crop = res.aligned_crop_jpeg;
       entry.detScore = res.det_score;
       entry.sizePx = res.face_size_px;
+      entry.quality = res.quality || null;
     }
   } catch (err) {
     entry.status = "rejected";
@@ -1026,13 +1048,21 @@ function renderRegSamples() {
     }
     if (s.status === "valid") {
       const dims = Array.isArray(s.sizePx) ? `${s.sizePx[0]}×${s.sizePx[1]}px` : "";
+      const q = s.quality || null;
+      const isWarn = q && q.status === "warning";
+      const badgeClass = isWarn ? "pill-warn" : "pill-match";
+      const badgeLabel = q && q.headline ? q.headline : "Good sample";
+      const extraTips = q && isWarn && Array.isArray(q.feedback) && q.feedback.length > 1
+        ? `<div class="muted small-copy">${escapeHtml(q.feedback.join(" · "))}</div>`
+        : "";
       return `
-        <div class="sample-item sample-item-valid" data-sample-status="valid">
+        <div class="sample-item sample-item-valid ${isWarn ? "sample-item-warn" : ""}" data-sample-status="valid">
           <div class="sample-crop-row">
             <img class="sample-crop-img" src="${s.crop}" alt="Detected face preview" />
             <div class="person-meta">
-              <span class="pill pill-match">Valid face</span>
+              <span class="pill ${badgeClass}">${escapeHtml(badgeLabel)}</span>
               <span class="muted small-copy mono">det ${Number(s.detScore || 0).toFixed(2)}${dims ? ` · ${dims}` : ""}</span>
+              ${extraTips}
             </div>
           </div>
           <div class="panel-head">
@@ -1539,6 +1569,7 @@ function wireEvents() {
       crop: c.aligned_crop_jpeg,
       detScore: c.det_score,
       sizePx: c.face_size_px,
+      quality: c.quality || null,
       reason: null,
     });
     clearFacePicker();

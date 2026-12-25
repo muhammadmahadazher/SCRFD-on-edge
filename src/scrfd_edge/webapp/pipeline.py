@@ -232,6 +232,97 @@ class PerTrackTemporalMemory:
         self._tracks.clear()
         self._frame_idx = 0
 
+    @property
+    def frame_idx(self) -> int:
+        return self._frame_idx
+
+    def peek_landmark_instability(
+        self,
+        detections: Sequence[Detection],
+        *,
+        max_frame_gap: int = 1,
+    ) -> list[tuple[int | None, float | None, bool]]:
+        """Read-only causal provisional track match & similarity-invariant landmark instability.
+
+        Does NOT mutate tracker state, track history, or frame_idx. Used strictly before the
+        adaptive retry decision so the actual tracker advances exactly once on final detections.
+
+        Returns per-detection tuples: (provisional_track_id, landmark_instability, is_ambiguous).
+        Returns instability=None for new tracks, expired/lost tracks, reacquired tracks
+        (frame gap > max_frame_gap), ambiguous crossings, or missing/degenerate landmarks.
+        """
+        fidx = self._frame_idx
+        active_tracks: dict[int, TrackTemporalState] = {
+            tid: st
+            for tid, st in self._tracks.items()
+            if st.last_frame_idx < fidx and (fidx - st.last_frame_idx) <= self.max_missed_frames
+        }
+        if not detections or not active_tracks:
+            return [(None, None, False) for _ in detections]
+
+        # Pairwise proximity/crossing check among current detections (read-only)
+        det_crossing: list[bool] = [False] * len(detections)
+        for i in range(len(detections)):
+            for j in range(i + 1, len(detections)):
+                if _boxes_crossing_or_close(detections[i].bbox, detections[j].bbox):
+                    det_crossing[i] = True
+                    det_crossing[j] = True
+
+        used_tracks: set[int] = set()
+        out: list[tuple[int | None, float | None, bool]] = []
+        for idx, det in enumerate(detections):
+            competing = [
+                tid
+                for tid, st in active_tracks.items()
+                if compute_box_iou(det.bbox, st.last_bbox) >= 0.10
+                or _boxes_crossing_or_close(det.bbox, st.last_bbox, iou_thresh=0.10, dist_ratio=0.95)
+            ]
+            is_ambiguous = bool(det_crossing[idx] or len(competing) >= 2)
+            if is_ambiguous:
+                out.append((None, None, True))
+                continue
+
+            best_tid: int | None = None
+            best_iou = self.iou_threshold
+            for tid, st in active_tracks.items():
+                if tid in used_tracks:
+                    continue
+                iou = compute_box_iou(det.bbox, st.last_bbox)
+                if iou >= best_iou:
+                    best_iou = iou
+                    best_tid = tid
+
+            if best_tid is None:
+                out.append((None, None, False))
+                continue
+
+            used_tracks.add(best_tid)
+            st = active_tracks[best_tid]
+            frame_gap = fidx - st.last_frame_idx
+            if frame_gap <= 0 or frame_gap > max(1, int(max_frame_gap)):
+                # Reacquired after missing frames: natural pose change, not landmark jitter
+                out.append((best_tid, None, False))
+                continue
+
+            prev_kps = np.asarray(st.last_landmarks, dtype=np.float64)
+            curr_kps = np.asarray(det.landmarks, dtype=np.float64)
+            if (
+                prev_kps.shape != (5, 2)
+                or curr_kps.shape != (5, 2)
+                or not np.all(np.isfinite(prev_kps))
+                or not np.all(np.isfinite(curr_kps))
+            ):
+                out.append((best_tid, None, False))
+                continue
+            inter_ocular = float(np.linalg.norm(curr_kps[1] - curr_kps[0]))
+            if inter_ocular <= 1e-3:
+                out.append((best_tid, None, False))
+                continue
+
+            instab = compute_similarity_landmark_instability(prev_kps, curr_kps)
+            out.append((best_tid, float(instab), False))
+        return out
+
     def step(
         self,
         detections: Sequence[Detection],
@@ -409,10 +500,12 @@ class PerTrackTemporalMemory:
 class BoundedRetryController:
     """Rate-capped second-pass trigger using strictly runtime-available signals.
 
-    Signals (evaluated only when the primary detector missed or returned uncertain faces):
+    Signals (evaluated only when budget permits):
     - track_lost: a face was detected 1-2 frames ago and primary just returned 0 detections
     - subthresh_candidate: primary raw score map contains a near-threshold candidate in [0.22, conf_thresh)
-    - uncertain_box: primary returned only uncertain detections (< uncertain_thresh)
+    - uncertain_box: primary returned an uncertain detection (< uncertain_thresh)
+    - landmark_instability: (opt-in) a reliably associated face track exhibits normalized 5-landmark
+      Procrustes instability >= instability_thresh relative to its strictly previous frame
     - dim_or_motion_probe: 0 detections with low luma or frame motion, rate-limited by probe_gap_frames
     """
 
@@ -425,13 +518,21 @@ class BoundedRetryController:
         probe_gap_frames: int = 5,
         subthresh_floor: float = 0.22,
         motion_mad_thresh: float = 3.5,
+        enable_landmark_instability: bool = False,
+        instability_thresh: float = 0.08,
+        use_min_face_conf: bool = False,
+        enable_missing_face_rules: bool = True,
     ) -> None:
         self.window_frames = max(1, int(window_frames))
-        self.max_retries_per_window = max(1, int(max_retries_per_window))
+        self.max_retries_per_window = max(0, int(max_retries_per_window))
         self.min_gap_frames = max(1, int(min_gap_frames))
         self.probe_gap_frames = max(1, int(probe_gap_frames))
         self.subthresh_floor = float(subthresh_floor)
         self.motion_mad_thresh = float(motion_mad_thresh)
+        self.enable_landmark_instability = bool(enable_landmark_instability)
+        self.instability_thresh = float(instability_thresh)
+        self.use_min_face_conf = bool(use_min_face_conf)
+        self.enable_missing_face_rules = bool(enable_missing_face_rules)
         self.reset()
 
     def reset(self) -> None:
@@ -452,6 +553,7 @@ class BoundedRetryController:
         mean_luma: float,
         thumb: np.ndarray,
         luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH,
+        max_landmark_instability: float | None = None,
     ) -> str | None:
         fidx = self._frame_idx
         self._frame_idx += 1
@@ -465,13 +567,14 @@ class BoundedRetryController:
             self._recent_retries.popleft()
 
         budget_ok = (
-            len(self._recent_retries) < self.max_retries_per_window
+            self.max_retries_per_window > 0
+            and len(self._recent_retries) < self.max_retries_per_window
             and (fidx - self._last_retry_fidx) >= self.min_gap_frames
         )
 
         reason: str | None = None
         if len(primary_dets) == 0:
-            if budget_ok:
+            if budget_ok and self.enable_missing_face_rules:
                 if 0 < self._frames_since_face <= 2:
                     reason = "track_lost"
                 elif self.subthresh_floor <= raw_max_score < conf_thresh:
@@ -481,9 +584,20 @@ class BoundedRetryController:
                 ) >= self.probe_gap_frames:
                     reason = "dim_or_motion_probe"
         else:
-            max_det = max(float(d.score) for d in primary_dets)
-            if max_det < uncertain_thresh and budget_ok:
+            ref_det = (
+                min(float(d.score) for d in primary_dets)
+                if self.use_min_face_conf
+                else max(float(d.score) for d in primary_dets)
+            )
+            if ref_det < uncertain_thresh and budget_ok:
                 reason = "uncertain_box"
+            elif (
+                self.enable_landmark_instability
+                and budget_ok
+                and max_landmark_instability is not None
+                and float(max_landmark_instability) >= self.instability_thresh
+            ):
+                reason = "landmark_instability"
 
         if reason is not None:
             self._last_retry_fidx = fidx
@@ -830,6 +944,8 @@ class RecognitionPipeline:
         low_light_luma_thresh: float = DEFAULT_LOW_LIGHT_LUMA_THRESH,
         enable_bounded_retry: bool = False,
         retry_controller: BoundedRetryController | None = None,
+        provisional_tracker: PerTrackTemporalMemory | None = None,
+        symmetric_secondary_selection: bool = False,
     ) -> tuple[list[Detection], dict[str, Any], float]:
         t0 = time.perf_counter()
         in_size = self.detector_manager.input_size
@@ -855,6 +971,7 @@ class RecognitionPipeline:
         retry_attempted = False
         retry_helped = False
         retry_reason: str | None = None
+        provisional_max_instab: float | None = None
         if (
             enable_bounded_retry
             and retry_controller is not None
@@ -863,6 +980,16 @@ class RecognitionPipeline:
             raw_max = max((float(np.max(t)) for t in raw if t.shape[-1] == 1), default=0.0)
             if thumb is None:
                 mean_luma, thumb = compute_fast_luma_and_thumb(bgr_image)
+            if (
+                retry_controller.enable_landmark_instability
+                and provisional_tracker is not None
+                and len(dets) > 0
+            ):
+                # Read-only causal match against strictly previous tracks (zero state mutation)
+                provisional = provisional_tracker.peek_landmark_instability(dets)
+                instabs = [inst for (_tid, inst, is_amb) in provisional if (inst is not None and not is_amb)]
+                if instabs:
+                    provisional_max_instab = max(instabs)
             reason = retry_controller.evaluate(
                 dets,
                 raw_max,
@@ -871,6 +998,7 @@ class RecognitionPipeline:
                 mean_luma=mean_luma,
                 thumb=thumb,
                 luma_thresh=low_light_luma_thresh,
+                max_landmark_instability=provisional_max_instab,
             )
             if reason is not None:
                 raw2 = self.detector_manager.infer_secondary_raw(nchw_f32)
@@ -882,11 +1010,24 @@ class RecognitionPipeline:
                         decode_scrfd_outputs(raw2, actual_size, conf_threshold=sec_conf, nms_threshold=nms_thresh),
                         lb,
                     )
-                    prev_max = max((float(d.score) for d in dets), default=0.0)
-                    new_max = max((float(d.score) for d in dets2), default=0.0)
-                    if (len(dets) == 0 and len(dets2) > 0) or (len(dets2) > 0 and new_max > prev_max + 0.05):
-                        dets = dets2
-                        retry_helped = True
+                    if symmetric_secondary_selection:
+                        # Identical candidate selection rule across confidence-only and landmark-aware policies:
+                        # accept secondary detections whenever 2.5G recovers more faces or yields higher mean score
+                        # (or preserves all faces when triggered by landmark instability).
+                        prev_mean = float(np.mean([float(d.score) for d in dets])) if dets else 0.0
+                        new_mean = float(np.mean([float(d.score) for d in dets2])) if dets2 else 0.0
+                        if (
+                            len(dets2) > len(dets)
+                            or (len(dets2) > 0 and len(dets2) == len(dets) and new_mean >= prev_mean - 0.02)
+                        ):
+                            dets = dets2
+                            retry_helped = True
+                    else:
+                        prev_max = max((float(d.score) for d in dets), default=0.0)
+                        new_max = max((float(d.score) for d in dets2), default=0.0)
+                        if (len(dets) == 0 and len(dets2) > 0) or (len(dets2) > 0 and new_max > prev_max + 0.05):
+                            dets = dets2
+                            retry_helped = True
             retry_controller.observe_final_detections(dets)
 
         meta = {
@@ -895,6 +1036,7 @@ class RecognitionPipeline:
             "retry_attempted": retry_attempted,
             "retry_helped": retry_helped,
             "retry_reason": retry_reason,
+            "provisional_max_instability": provisional_max_instab,
         }
         det_ms = (time.perf_counter() - t0) * 1000.0
         return dets, meta, det_ms
@@ -969,6 +1111,7 @@ class RecognitionPipeline:
         tracker: PerTrackTemporalMemory | None = None,
         live_embed_cadence: int = 1,
         retry_controller: BoundedRetryController | None = None,
+        symmetric_secondary_selection: bool = False,
     ) -> FrameAnalysis:
         t_start = time.perf_counter()
         dets, meta, det_ms = self.detect_faces(
@@ -980,6 +1123,8 @@ class RecognitionPipeline:
             low_light_luma_thresh=settings.low_light_luma_thresh,
             enable_bounded_retry=settings.enable_bounded_retry,
             retry_controller=retry_controller,
+            provisional_tracker=tracker,
+            symmetric_secondary_selection=symmetric_secondary_selection,
         )
 
         # (tid, instab, is_new, is_reacquired, is_crossing)

@@ -21,6 +21,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from ..embedder import ArcFaceOnnxEmbedder, FaceEmbedder
+from ..enrollment_quality import assess_enrollment_sample
 from ..gallery import LABEL_NO_FACE, OUTCOME_NO_FACE
 from .auth import AuthManager, SESSION_COOKIE_NAME
 from .camera_worker import FrameStreamReader, LiveCameraWorker, save_opt_in_snapshot
@@ -503,15 +504,43 @@ def create_app(
             raise HTTPException(status_code=404, detail="Sample image file no longer exists.")
         return FileResponse(path=str(img_path), media_type="image/jpeg")
 
+    def _get_staged_embeddings(user_id: int, tokens: Sequence[str]) -> list[np.ndarray]:
+        now_ts = time.time()
+        out: list[np.ndarray] = []
+        with staged_lock:
+            _prune_staged_locked(now_ts)
+            for tok in tokens:
+                rec = staged_samples.get(tok)
+                if rec is not None and int(rec["user_id"]) == int(user_id):
+                    out.append(rec["embedding"].copy())
+        return out
+
+    def _collect_reference_embeddings(
+        user_id: int,
+        person_id: int | None,
+        staged_tokens: Sequence[str],
+    ) -> list[np.ndarray]:
+        refs: list[np.ndarray] = []
+        if person_id is not None:
+            for pid, _name, emb in db.load_active_embeddings():
+                if int(pid) == int(person_id):
+                    refs.append(emb)
+        if staged_tokens:
+            refs.extend(_get_staged_embeddings(user_id, staged_tokens))
+        return refs
+
     @app.post("/api/enroll/preview")
     async def enroll_preview(
         request: Request,
         file: UploadFile | None = File(default=None),
         source: str = Form(default="upload"),
         allow_multi_select: bool = Form(default=False),
+        person_id: int | None = Form(default=None),
+        staged_tokens: list[str] = Form(default=[]),
     ) -> dict[str, Any]:
         sess = auth.require_role(request, ("admin",), check_csrf=True)
         settings = db.get_pipeline_settings()
+        ref_embeddings = _collect_reference_embeddings(sess.user_id, person_id, staged_tokens)
 
         if source == "live_camera":
             bgr = camera_worker.get_latest_raw_frame()
@@ -541,6 +570,9 @@ def create_app(
                 out_candidates: list[dict[str, Any]] = []
                 for idx, (det, crop, emb) in enumerate(candidates, start=1):
                     tok = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb)
+                    q_rep = assess_enrollment_sample(
+                        bgr, det, crop, emb, existing_embeddings=ref_embeddings
+                    )
                     bw = int(round(float(det.bbox[2] - det.bbox[0])))
                     bh = int(round(float(det.bbox[3] - det.bbox[1])))
                     x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
@@ -558,6 +590,7 @@ def create_app(
                             "bbox": [round(float(v), 2) for v in det.bbox],
                             "sample_token": tok,
                             "aligned_crop_jpeg": _encode_jpeg_b64(crop),
+                            "quality": q_rep.to_dict(),
                         }
                     )
                 return {
@@ -581,6 +614,9 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 
+        q_rep = assess_enrollment_sample(
+            bgr, det, crop, emb, existing_embeddings=ref_embeddings
+        )
         sample_token = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb)
         bw = int(round(float(det.bbox[2] - det.bbox[0])))
         bh = int(round(float(det.bbox[3] - det.bbox[1])))
@@ -601,6 +637,7 @@ def create_app(
             "sample_token": sample_token,
             "preview_jpeg": _encode_jpeg_b64(preview),
             "aligned_crop_jpeg": _encode_jpeg_b64(crop),
+            "quality": q_rep.to_dict(),
         }
 
     @app.post("/api/people", status_code=status.HTTP_201_CREATED)
