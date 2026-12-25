@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -397,14 +398,21 @@ def main() -> None:
     parser.add_argument(
         "--datasets-dir",
         type=Path,
-        default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/datasets"),
+        default=Path(os.environ.get("SCRFD_DATASETS_DIR", "datasets")),
+        help="Root directory containing intel_sample_videos/ and derf_720p/ (or set SCRFD_DATASETS_DIR).",
     )
-    parser.add_argument("--models-dir", type=Path, default=Path("/home/hal/SCRFD-on-edge-phase6/models"))
-    parser.add_argument("--random-trials", type=int, default=100)
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        default=Path(os.environ.get("SCRFD_MODELS_DIR", "models")),
+        help="Directory containing SCRFD and ArcFace ONNX models (or set SCRFD_MODELS_DIR).",
+    )
+    parser.add_argument("--random-trials", type=int, default=100, help="Deterministic seeded random trials.")
     parser.add_argument(
         "--out-json",
         type=Path,
-        default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/research_phase2/enrollment_quality_results.json"),
+        default=Path("results/enrollment_quality_results.json"),
+        help="Output JSON path for benchmark metrics (default: results/enrollment_quality_results.json).",
     )
     args = parser.parse_args()
     args.out_json.parent.mkdir(parents=True, exist_ok=True)

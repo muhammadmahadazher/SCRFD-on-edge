@@ -413,14 +413,21 @@ def main() -> None:
     parser.add_argument(
         "--phase1-json",
         type=Path,
-        default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/research_phase1/adaptive_selection_results.json"),
+        default=Path("results/adaptive_selection_results.json"),
+        help="Input JSON from scripts/benchmark_adaptive_selection.py (default: results/adaptive_selection_results.json).",
     )
     parser.add_argument(
         "--phase2-json",
         type=Path,
-        default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/research_phase2/enrollment_quality_results.json"),
+        default=Path("results/enrollment_quality_results.json"),
+        help="Input JSON from scripts/benchmark_enrollment_quality.py (default: results/enrollment_quality_results.json).",
     )
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parents[1] / "docs/assets")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "docs/assets",
+        help="Output directory for rendered PNG charts (default: docs/assets).",
+    )
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     tmp_svg_dir = args.phase1_json.parent / "svg_tmp"

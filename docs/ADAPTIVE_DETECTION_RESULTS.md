@@ -74,7 +74,7 @@ flowchart LR
 
 ## 5. Phase 1 Results — Five-Mode Ablation & Matched-Threshold Isolation
 
-*Offline evaluation set: `1,250` frames (`9` clips), `2,813` SCRFD-10G reference pseudo-label faces (`826` enrolled, `1,987` unenrolled). Unenrolled recognition rejections are computed strictly over **detected** unenrolled faces—missed detections are reported separately and never counted as successful rejections. Reproducible command: `PYTHONPATH=src python scripts/benchmark_adaptive_selection.py`.*
+*Offline evaluation set: `1,250` frames (`9` clips), `2,813` SCRFD-10G reference pseudo-label faces (`826` enrolled, `1,987` unenrolled). Unenrolled recognition rejections are computed strictly over **detected** unenrolled faces—missed detections are reported separately and never counted as successful rejections. Reproducible command: `PYTHONPATH=src python scripts/benchmark_adaptive_selection.py --datasets-dir <datasets_dir> --models-dir <models_dir> --out-json results/adaptive_selection_results.json`.*
 
 | Mode *(Thresholds)* | Det Recall (`IoU≥0.50`, `n=2,813`) | FPPI | Extra TPs vs. A (/100 calls) | Enrolled Correct ID (`n=826`) | Unenrolled Detected & Rejected *(Missed Det)* | False IDs (`n=2,813`) | Executed Retries (`n=1,250`) | Pi Timing Sample (`n=200`, Med / p95 / FPS) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -124,7 +124,7 @@ In the verified benchmark below, duplicate `HeadPose_Male` is replaced with the 
 
 ### Five-Baseline Ablation on Both Candidate Pools (`K = 3`, Gallery Size = `21`, Cosine `≥ 0.45`)
 
-Evaluated across `445` enrolled + `152` unenrolled held-out queries (`SCRFD-500M` + `w600k_mbf`, selection strictly independent of evaluation queries; `0.40 ms` median / `0.44 ms` p95 quality-assessment overhead per sample). Reproducible command: `PYTHONPATH=src python scripts/benchmark_enrollment_quality.py`.
+Evaluated across `445` enrolled + `152` unenrolled held-out queries (`SCRFD-500M` + `w600k_mbf`, selection strictly independent of evaluation queries; `0.40 ms` median / `0.44 ms` p95 quality-assessment overhead per sample). Reproducible commands: `PYTHONPATH=src python scripts/benchmark_enrollment_quality.py --datasets-dir <datasets_dir> --models-dir <models_dir> --out-json results/enrollment_quality_results.json` and `python scripts/plot_research_charts.py --phase1-json results/adaptive_selection_results.json --phase2-json results/enrollment_quality_results.json --out-dir docs/assets`.
 
 #### Condition 1 — Controlled Mixed-Quality Stress Pools (`67` candidates, synthetic blur/dim on early burst)
 

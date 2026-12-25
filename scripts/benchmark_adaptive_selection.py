@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase 1 Benchmark: Landmark-Aware Adaptive Model Selection (SCRFD-500M -> SCRFD-2.5G, CPU FP32).
 
-Evaluates five strategies on strictly identity-disjoint Tuning and Held-Out Evaluation splits:
+Evaluates five strategies on separate Tuning and Held-Out Evaluation clip splits:
   A — Always SCRFD-500M (640x384, CPU FP32)
   B — Always SCRFD-2.5G (640x384, CPU FP32)
   C — SCRFD-500M + Confidence-only bounded SCRFD-2.5G retry (target budget 15%)
@@ -10,7 +10,10 @@ Evaluates five strategies on strictly identity-disjoint Tuning and Held-Out Eval
 
 Methodology:
 - Thresholds for C and D are calibrated EXCLUSIVELY on the Tuning Split, then FROZEN.
-- Held-Out Evaluation Split is strictly identity-disjoint from Tuning, with separate enrollment crops.
+- Tuning and Held-Out Evaluation galleries use separate source clips and labels (note: manual
+  audit disclosed that Intel actor T_Male in head-pose-face-detection-male.mp4 without glasses
+  and Walker_A in face-demographics-walking-and-pause.mp4 with glasses share the same actor
+  across different recordings).
 - Reference boxes on video clips are model-generated reference pseudo-labels produced by
   high-capacity SCRFD-10G (640x640) on clean uncorrupted source frames (0 boxes verified on
   empty control clips), with clean-frame ArcFace/FAISS identity pseudo-labels. These are NOT
@@ -28,6 +31,7 @@ import argparse
 from dataclasses import dataclass
 import glob
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -204,16 +208,25 @@ def build_split_galleries_and_clips(
     datasets_dir: Path,
     det_10g: OnnxCpuBackend,
     embedder: ArcFaceOnnxEmbedder,
+    *,
+    stress_dir: Path | None = None,
 ) -> tuple[
     _BenchGalleryStore,
     list[dict[str, Any]],
     _BenchGalleryStore,
     list[dict[str, Any]],
 ]:
-    """Build strictly identity-disjoint Tuning and Held-Out Evaluation splits + separate enrollment galleries."""
+    """Build separate Tuning and Held-Out Evaluation clip splits + galleries.
+
+    Note: Tuning and evaluation galleries use separate source clips and labels; manual audit
+    disclosed Intel actor overlap between tuning clip T_Male (no glasses) and evaluation clip
+    Walker_A (with glasses) across different recordings.
+    """
     intel = datasets_dir / "intel_sample_videos"
     derf = datasets_dir / "derf_720p"
-    stress = datasets_dir.parent / "phase6_stress"
+    stress = stress_dir if stress_dir is not None else (datasets_dir / "phase6_stress")
+    if not stress.is_dir():
+        stress = datasets_dir.parent / "phase6_stress"
 
     def enroll_from_video(
         gallery: FaissFaceGallery,
@@ -246,7 +259,7 @@ def build_split_galleries_and_clips(
         assert added, f"Failed to enroll {label} from {vid_path}"
         return added
 
-    # -------------------- TUNING GALLERY (strictly disjoint identities) --------------------
+    # -------------------- TUNING GALLERY (separate calibration clips) --------------------
     tune_gallery = _BenchGalleryStore()
     enroll_from_video(tune_gallery, 1, "T_Female", intel / "head-pose-face-detection-female.mp4", [20, 45, 70])
     enroll_from_video(tune_gallery, 2, "T_Male", intel / "head-pose-face-detection-male.mp4", [20, 45, 70])
@@ -302,7 +315,7 @@ def build_split_galleries_and_clips(
         },
     ]
 
-    # -------------------- HELD-OUT EVALUATION GALLERY (100% identity-disjoint!) --------------------
+    # -------------------- HELD-OUT EVALUATION GALLERY (separate clips; T_Male/Walker_A actor overlap disclosed) --------------------
     eval_gallery = _BenchGalleryStore()
     # Walkers A, B, D enrolled from SEPARATE clip face-demographics-walking.mp4 (Walker_C remains UNENROLLED!)
     enroll_from_video(eval_gallery, 10, "Walker_A", intel / "face-demographics-walking.mp4", [65, 80, 95])
@@ -410,7 +423,7 @@ def cache_clip_outputs(
     conf_thresh: float = 0.45,
     luma_thresh: float = 65.0,
 ) -> tuple[list[CachedFrame], list[tuple[str, str, np.ndarray]]]:
-    """Cache causal per-frame 500M/2.5G outputs and clean-frame 10G reference GT."""
+    """Cache causal per-frame 500M/2.5G outputs and clean-frame 10G/ArcFace model-generated reference pseudo-labels."""
     cached: list[CachedFrame] = []
     eval_bgrs: list[tuple[str, str, np.ndarray]] = []
     for clip in clips:
@@ -995,17 +1008,32 @@ def measure_real_onboard_latency(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 1 Landmark-Aware Adaptive Model Selection Benchmark")
+    parser = argparse.ArgumentParser(
+        description="Phase 1 Landmark-Aware Adaptive Model Selection Benchmark (CPU FP32)"
+    )
     parser.add_argument(
         "--datasets-dir",
         type=Path,
-        default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/datasets"),
+        default=Path(os.environ.get("SCRFD_DATASETS_DIR", "datasets")),
+        help="Root directory containing intel_sample_videos/ and derf_720p/ (or set SCRFD_DATASETS_DIR).",
     )
-    parser.add_argument("--models-dir", type=Path, default=Path("/home/hal/SCRFD-on-edge-phase6/models"))
+    parser.add_argument(
+        "--stress-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing empty_dark_020x.mp4 (defaults to <datasets-dir>/phase6_stress).",
+    )
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        default=Path(os.environ.get("SCRFD_MODELS_DIR", "models")),
+        help="Directory containing SCRFD and ArcFace ONNX models (or set SCRFD_MODELS_DIR).",
+    )
     parser.add_argument(
         "--out-json",
         type=Path,
-        default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/research_phase1/adaptive_selection_results.json"),
+        default=Path("results/adaptive_selection_results.json"),
+        help="Output JSON path for benchmark metrics (default: results/adaptive_selection_results.json).",
     )
     parser.add_argument(
         "--reuse-timing-from",
@@ -1016,14 +1044,16 @@ def main() -> None:
     args = parser.parse_args()
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
 
-    print("[1/5] Loading ONNX models (10G GT oracle, 500M primary, 2.5G secondary, ArcFace MBF)...")
+    print("[1/5] Loading ONNX models (10G pseudo-label ref, 500M primary, 2.5G secondary, ArcFace MBF)...")
     det_10g = OnnxCpuBackend(args.models_dir / "scrfd_10g_bnkps_640x640.onnx", intra_op_num_threads=6, allow_spinning=False)
     det_500m = OnnxCpuBackend(args.models_dir / "scrfd_500m_bnkps_640x384.onnx", intra_op_num_threads=6, allow_spinning=False)
     det_25g = OnnxCpuBackend(args.models_dir / "scrfd_2.5g_bnkps_640x384.onnx", intra_op_num_threads=6, allow_spinning=False)
     embedder = ArcFaceOnnxEmbedder(args.models_dir / "w600k_mbf.onnx", intra_op_num_threads=4, allow_spinning=False)
 
-    print("[2/5] Building strictly identity-disjoint Tuning and Held-Out Evaluation splits...")
-    tune_gallery, tune_clips, eval_gallery, eval_clips = build_split_galleries_and_clips(args.datasets_dir, det_10g, embedder)
+    print("[2/5] Building separate Tuning and Held-Out Evaluation clip splits (T_Male/Walker_A overlap disclosed)...")
+    tune_gallery, tune_clips, eval_gallery, eval_clips = build_split_galleries_and_clips(
+        args.datasets_dir, det_10g, embedder, stress_dir=args.stress_dir
+    )
 
     print(f"  Caching Tuning Split ({sum(len(c['frames']) for c in tune_clips)} frames across {len(tune_clips)} clips)...")
     tune_cached, _ = cache_clip_outputs(tune_clips, tune_gallery, det_10g, det_500m, det_25g, embedder)

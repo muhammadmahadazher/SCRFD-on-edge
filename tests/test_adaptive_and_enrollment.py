@@ -468,6 +468,27 @@ def test_smart_enrollment_enforces_session_ownership_and_role(tmp_path: Path) ->
 
         tok = client.post("/api/enroll/preview", files={"file": ("a.png", img, "image/png")}, headers=h1).json()["sample_token"]
 
+        # Same admin logging into a SEPARATE session must NOT be able to reuse session 1's staged token
+        client.cookies.clear()
+        csrf_admin1_sess2 = _login(client, "admin", "AdminPass123!")
+        same_user_other_sess = client.post(
+            "/api/enroll/select-best",
+            json={"sample_tokens": [tok], "k": 1},
+            headers={"X-CSRF-Token": csrf_admin1_sess2},
+        )
+        assert same_user_other_sess.status_code == 400
+        pid_tmp = client.post(
+            "/api/people",
+            json={"name": "SessionCheck"},
+            headers={"X-CSRF-Token": csrf_admin1_sess2},
+        ).json()["person"]["id"]
+        save_other_sess = client.post(
+            f"/api/people/{pid_tmp}/samples",
+            data={"sample_tokens": [tok]},
+            headers={"X-CSRF-Token": csrf_admin1_sess2},
+        )
+        assert save_other_sess.status_code == 400
+
         # Log in as admin2 -> must NOT be able to access admin1's staged token
         csrf_admin2 = _login(client, "admin2", "Admin2Pass123!")
         cross = client.post(

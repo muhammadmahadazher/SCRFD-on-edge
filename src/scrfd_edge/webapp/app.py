@@ -241,7 +241,7 @@ def create_app(
     app.state.camera_worker = camera_worker
     app.state.media_out_dir = media_out_dir
 
-    # Bounded in-memory staging cache for previewed enrollment samples (TTL 10 min, scoped to user)
+    # Bounded in-memory staging cache for previewed enrollment samples (TTL 10 min, strictly scoped to session)
     staged_lock = threading.Lock()
     staged_samples: dict[str, dict[str, Any]] = {}
     STAGED_TTL_S = 600.0
@@ -255,8 +255,16 @@ def create_app(
             oldest_k = min(staged_samples, key=lambda k: float(staged_samples[k]["created_at"]))
             staged_samples.pop(oldest_k, None)
 
+    def _matches_staged_owner(rec: dict[str, Any] | None, user_id: int, session_hash: str) -> bool:
+        return (
+            rec is not None
+            and int(rec["user_id"]) == int(user_id)
+            and str(rec.get("session_hash", "")) == str(session_hash)
+        )
+
     def _stage_enrollment_sample(
         user_id: int,
+        session_hash: str,
         det_score: float,
         crop: np.ndarray,
         emb: np.ndarray,
@@ -268,6 +276,7 @@ def create_app(
             _prune_staged_locked(now_ts)
             staged_samples[tok] = {
                 "user_id": int(user_id),
+                "session_hash": str(session_hash),
                 "det_score": float(det_score),
                 "crop": crop.copy(),
                 "embedding": emb.copy(),
@@ -277,27 +286,31 @@ def create_app(
             _prune_staged_locked(now_ts)
         return tok
 
-    def _discard_staged_samples(user_id: int, tokens: Sequence[str]) -> int:
+    def _discard_staged_samples(user_id: int, session_hash: str, tokens: Sequence[str]) -> int:
         removed = 0
         with staged_lock:
             for tok in tokens:
                 rec = staged_samples.get(tok)
-                if rec is not None and int(rec["user_id"]) == int(user_id):
+                if _matches_staged_owner(rec, user_id, session_hash):
                     staged_samples.pop(tok, None)
                     removed += 1
         return removed
 
-    def _pop_staged_samples(user_id: int, tokens: list[str]) -> list[tuple[float, np.ndarray, np.ndarray]]:
+    def _pop_staged_samples(
+        user_id: int,
+        session_hash: str,
+        tokens: list[str],
+    ) -> list[tuple[float, np.ndarray, np.ndarray]]:
         now_ts = time.time()
         with staged_lock:
             _prune_staged_locked(now_ts)
             # Validate all tokens first so multi-sample save stays atomic
             for tok in tokens:
                 rec = staged_samples.get(tok)
-                if rec is None or int(rec["user_id"]) != int(user_id):
+                if not _matches_staged_owner(rec, user_id, session_hash):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="One or more previewed samples expired. Please re-capture or re-upload the sample.",
+                        detail="One or more previewed samples expired or belong to another session. Please re-capture or re-upload the sample.",
                     )
             out: list[tuple[float, np.ndarray, np.ndarray]] = []
             for tok in tokens:
@@ -531,19 +544,20 @@ def create_app(
             raise HTTPException(status_code=404, detail="Sample image file no longer exists.")
         return FileResponse(path=str(img_path), media_type="image/jpeg")
 
-    def _get_staged_embeddings(user_id: int, tokens: Sequence[str]) -> list[np.ndarray]:
+    def _get_staged_embeddings(user_id: int, session_hash: str, tokens: Sequence[str]) -> list[np.ndarray]:
         now_ts = time.time()
         out: list[np.ndarray] = []
         with staged_lock:
             _prune_staged_locked(now_ts)
             for tok in tokens:
                 rec = staged_samples.get(tok)
-                if rec is not None and int(rec["user_id"]) == int(user_id):
+                if _matches_staged_owner(rec, user_id, session_hash):
                     out.append(rec["embedding"].copy())
         return out
 
     def _collect_reference_embeddings(
         user_id: int,
+        session_hash: str,
         person_id: int | None,
         staged_tokens: Sequence[str],
     ) -> list[np.ndarray]:
@@ -553,7 +567,7 @@ def create_app(
                 if int(pid) == int(person_id):
                     refs.append(emb)
         if staged_tokens:
-            refs.extend(_get_staged_embeddings(user_id, staged_tokens))
+            refs.extend(_get_staged_embeddings(user_id, session_hash, staged_tokens))
         return refs
 
     @app.post("/api/enroll/preview")
@@ -567,7 +581,9 @@ def create_app(
     ) -> dict[str, Any]:
         sess = auth.require_role(request, ("admin",), check_csrf=True)
         settings = db.get_pipeline_settings()
-        ref_embeddings = _collect_reference_embeddings(sess.user_id, person_id, staged_tokens)
+        ref_embeddings = _collect_reference_embeddings(
+            sess.user_id, sess.token_hash, person_id, staged_tokens
+        )
 
         if source == "live_camera":
             bgr = camera_worker.get_latest_raw_frame()
@@ -599,7 +615,9 @@ def create_app(
                     q_rep = assess_enrollment_sample(
                         bgr, det, crop, emb, existing_embeddings=ref_embeddings
                     )
-                    tok = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb, quality=q_rep)
+                    tok = _stage_enrollment_sample(
+                        sess.user_id, sess.token_hash, float(det.score), crop, emb, quality=q_rep
+                    )
                     bw = int(round(float(det.bbox[2] - det.bbox[0])))
                     bh = int(round(float(det.bbox[3] - det.bbox[1])))
                     x1, y1, x2, y2 = [int(round(v)) for v in det.bbox]
@@ -644,7 +662,9 @@ def create_app(
         q_rep = assess_enrollment_sample(
             bgr, det, crop, emb, existing_embeddings=ref_embeddings
         )
-        sample_token = _stage_enrollment_sample(sess.user_id, float(det.score), crop, emb, quality=q_rep)
+        sample_token = _stage_enrollment_sample(
+            sess.user_id, sess.token_hash, float(det.score), crop, emb, quality=q_rep
+        )
         bw = int(round(float(det.bbox[2] - det.bbox[0])))
         bh = int(round(float(det.bbox[3] - det.bbox[1])))
 
@@ -685,7 +705,7 @@ def create_app(
             _prune_staged_locked(now_ts)
             for tok in unique_tokens:
                 rec = staged_samples.get(tok)
-                if rec is None or int(rec["user_id"]) != int(sess.user_id):
+                if not _matches_staged_owner(rec, sess.user_id, sess.token_hash):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="One or more candidate samples expired or do not belong to this session.",
@@ -776,7 +796,7 @@ def create_app(
         # Validate ALL inputs first so multi-sample enrollment stays atomic
         to_persist: list[tuple[float, np.ndarray, np.ndarray]] = []
         if clean_tokens:
-            to_persist.extend(_pop_staged_samples(sess.user_id, clean_tokens))
+            to_persist.extend(_pop_staged_samples(sess.user_id, sess.token_hash, clean_tokens))
         else:
             images: list[tuple[str, np.ndarray]] = []
             if source == "live_camera":
@@ -825,7 +845,7 @@ def create_app(
         if discard_tokens:
             clean_discard = [t.strip() for item in discard_tokens for t in str(item).split(",") if t.strip()]
             if clean_discard:
-                _discard_staged_samples(sess.user_id, clean_discard)
+                _discard_staged_samples(sess.user_id, sess.token_hash, clean_discard)
         updated_person = db.get_person(person_id)
         return {
             "person": _decorate_person_public(updated_person) if updated_person else None,
