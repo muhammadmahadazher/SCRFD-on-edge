@@ -7,7 +7,7 @@
 ## 1. Research Questions
 
 1. **Landmark-Aware Adaptive Detector Selection (Phase 1):** *Can temporal facial landmark instability—computed strictly causally across consecutive tracked frames after compensating for translation, rotation, and scale—improve the selection of difficult frames for higher-capacity face detection (`SCRFD-2.5G`) under a constrained 15% computational retry budget?*
-2. **Quality- and Diversity-Aware Multi-Sample Enrollment (Phase 2):** *Can lightweight, non-neural computer vision quality signals combined with cosine embedding diversity improve held-out identification accuracy and reduce false identifications at equal gallery size (`K = 3` samples per person)?*
+2. **Quality- and Diversity-Aware Multi-Sample Enrollment (Phase 2):** *Can lightweight, non-neural computer vision quality signals combined with cosine embedding diversity improve held-out identification accuracy at equal gallery size (`K = 3` samples per person) compared to unguided bursts, uniform random sampling, evenly spaced sampling, and quality-only selection?*
 
 ---
 
@@ -28,7 +28,7 @@ $$
 I_t = \frac{\sqrt{\frac{1}{5}\sum_{k=1}^{5} \left\| \hat{p}_{t-1,k} - p_{t,k} \right\|_2^2}}{\max\!\left(\left\| p_{t,\text{right\_eye}} - p_{t,\text{left\_eye}} \right\|_2,\; \epsilon\right)}
 $$
 
-By construction, pure 2D translation, rotation, and isotropic scale yield $I_t = 0$, whereas non-rigid landmark localization jitter (e.g., under dim light, partial occlusion, motion blur, or multi-face interference) produces $I_t > 0$.
+Pure 2D translation, rotation, and isotropic scale yield $I_t = 0$, whereas non-rigid landmark localization jitter produces $I_t > 0$.
 
 ---
 
@@ -48,49 +48,62 @@ flowchart LR
 
 **Causal & edge-case guarantees** (verified in `tests/test_adaptive_and_enrollment.py`):
 - **Read-only provisional lookup:** `PerTrackTemporalMemory.peek_landmark_instability()` inspects only tracks with `last_frame_idx < fidx` and never mutates `frame_idx`, track history, or identity caches.
-- **Single tracker advancement:** `tracker.step(final_dets)` executes **exactly once per frame** after final detections are chosen.
-- **Safe exclusions:** New tracks, lost/expired tracks, reacquired tracks (`frame_gap > 1`), ambiguous crossings/overlapping boxes, and non-finite/degenerate landmarks safely return `instability = None` so they never trigger spurious landmark retries.
+- **Single tracker advancement:** `tracker.step(final_dets)` executes **exactly once per frame** after final detections are selected.
+- **Safe exclusions:** New tracks, lost/expired tracks, reacquired tracks (`frame_gap > 1`), ambiguous crossings/overlapping boxes, and non-finite/degenerate landmarks safely return `instability = None`.
 
 ---
 
-## 4. Phase 1 Experimental Methodology & Dataset Splits
+## 4. Phase 1 Experimental Methodology & Reference Pseudo-Labels
 
-- **Strict Identity-Disjoint Split (Zero Leakage):**
-  - **Tuning Split (calibration ONLY):** `500` frames across `6` clips (`3` distinct identities: `T_Female`, `T_Male`, unenrolled `Johnny` + dimmed empty scenes) covering head rotation, `0.25×` dim lighting, `38%` box-area occlusion, 2-face dim+blur, unenrolled normal, and empty dark scenes.
-  - **Held-Out Evaluation Split (frozen thresholds, zero retuning):** `1,250` frames across `9` clips (`2,813` GT faces; `7` enrolled + `25` unenrolled tracks; `33–35` causal tracks) from Intel sample videos and Derf 720p sequences (`face-demographics-walking-and-pause` normal/dim/occluded with separate enrollment from `face-demographics-walking`, `driver-action-recognition`, `vidyo1` enrolled from separate `vidyo4`, `KristenAndSara` dim+blur, `FourPeople` dim, `classroom` distant/small, and `90` verified empty frames).
-- **Reference Ground Truth:** Derived from high-capacity `SCRFD-10G (640×640)` on **clean uncorrupted source frames** (and explicitly `0` GT boxes on empty control clips). GT is used strictly for offline scoring—never for runtime decisions.
-- **Controlled C vs. D Comparison:** Strategies **C** and **D** share identical missing-face recovery rules (`track_lost`, `subthresh_candidate`, `dim_or_motion_probe`), preprocessing (gated CLAHE `luma < 65`), recognition settings (`w600k_mbf`, cosine `>= 0.45`, cadence `3`), symmetric candidate selection, and sliding-window budget (`3/20 = 15%`, `min_gap = 2`). The **only** algorithmic difference is enabling `landmark_instability` in **D**.
+- **Model-Generated Reference Pseudo-Labels (Important Distinction):**
+  - Per-frame video reference boxes are **model-generated reference pseudo-labels** produced by high-capacity `SCRFD-10G (640×640)` on **clean uncorrupted source frames** (and explicitly `0` boxes on empty control clips), with clean-frame `ArcFace/FAISS` reference identity assignments.
+  - These are **NOT independently human-annotated ground truth** and must be distinguished from independently human-annotated **WIDER FACE** (`3,226` validation images, reported in `README.md`) and **COFW** benchmarks. Reference pseudo-labels are used strictly for offline scoring—never for runtime decisions.
+- **Tuning vs. Held-Out Evaluation Splits:**
+  - **Tuning Split (calibration ONLY):** `500` frames across `6` clips (`T_Female`, `T_Male`, unenrolled `Johnny`, plus dimmed empty controls).
+  - **Held-Out Evaluation Split (frozen thresholds, zero retuning):** `1,250` frames across `9` clips (`2,813` reference faces: `826` enrolled, `1,987` unenrolled) spanning normal, dim (`0.25×`), `38%` box-area occlusion, head rotation, multi-face, distant/small (`classroom`), and `90` empty frames.
+  - *Split-overlap disclosure:* Although tuning and evaluation galleries use separate source clips and labels, manual visual/embedding audit revealed that tuning clip `T_Male` (`head-pose-face-detection-male.mp4`, no glasses) and evaluation clip `Walker_A` (`face-demographics-walking-and-pause.mp4`, with glasses) share the same Intel actor across different recordings.
+- **Offline Policy Evaluation vs. Separate On-Board Timing Sample:**
+  - Detection and identification metrics below come from **causal offline evaluation over all `1,250` held-out frames** using cached per-frame `SCRFD-500M` and `SCRFD-2.5G` outputs.
+  - Processing speed, median/p95 latency, and peak SoC temperature are measured **separately without caching** on a **`200`-frame evenly sampled subset** running real ONNX Runtime CPU (`6T` det / `4T` emb, spinning off) on the Orange Pi 5 Pro.
 - **Frozen 15% Tuning Calibration:**
-  - **C (Confidence-Only):** `uncertain_thresh = 0.85` (tuning retry rate `14.2%`).
-  - **D (Confidence + Landmark Instability):** `uncertain_thresh = 0.75`, `instability_thresh = 0.03` (tuning retry rate `7.8%`, `8` landmark triggers).
-- **Real On-Board Timing:** While cached causal detector outputs enable exact policy sweeps across budgets (`5%–30%`), **all latency, FPS, and SoC temperature numbers below are measured separately via uncached real ONNX CPU execution on the Orange Pi 5 Pro (`6T` det / `4T` emb, `200` evenly sampled held-out frames)**.
+  - **C (Confidence-Only):** `uncertain_thresh = 0.85`, `window = 20`, `max_retries = 3`, `min_gap = 2` (tuning retry rate `14.2%`).
+  - **D (Confidence + Landmark Instability):** `uncertain_thresh = 0.75`, `instability_thresh = 0.03`, `window = 20`, `max_retries = 3`, `min_gap = 2` (tuning retry rate `7.8%`, `8` landmark triggers).
+  - **Matched-Threshold Isolation Control (`C_matched`):** To isolate landmark instability cleanly without the confidence-threshold difference (`0.85` vs `0.75`), we additionally evaluate confidence-only **C** at the **exact same frozen confidence threshold (`0.75`) and retry cap (`3/20`)** as **D**.
 
 ---
 
-## 5. Phase 1 Results — Five-Mode Ablation Table (Held-Out Split)
+## 5. Phase 1 Results — Five-Mode Ablation & Matched-Threshold Isolation
 
-*Test set size: `1,250` frames (`9` clips), `2,813` GT faces (`826` enrolled, `1,987` unenrolled), `7` enrolled identities + `25` unenrolled tracks. Reproducible command: `PYTHONPATH=src python scripts/benchmark_adaptive_selection.py`.*
+*Offline evaluation set: `1,250` frames (`9` clips), `2,813` SCRFD-10G reference pseudo-label faces (`826` enrolled, `1,987` unenrolled). Unenrolled recognition rejections are computed strictly over **detected** unenrolled faces—missed detections are reported separately and never counted as successful rejections. Reproducible command: `PYTHONPATH=src python scripts/benchmark_adaptive_selection.py`.*
 
-| Mode | Det Recall (`IoU≥0.50`) | FPPI | Extra TPs / 100 Retries | Correct ID Rate (`n=826`) | Unenrolled Rejection (`n=1,987`) | False IDs (`n=2,813`) | Mean TTFC (f / s@20) | Executed Retries | Real Pi Latency (Med / p95) | Real Pi E2E FPS | Peak SoC Temp |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **A — Always SCRFD-500M** | `93.89%` (`2,641`) | `0.0152` | — | `95.28%` (`787`) | `99.85%` | `3 / 2,813` | `0.43 f` / `0.021 s` | `0` (`0.00%`) | `42.6 / 98.2 ms` | **`21.04`** | `65.6 °C` |
-| **B — Always SCRFD-2.5G** | **`98.08%`** (`2,759`) | **`0.0056`** | `+9.44` | `94.79%` (`783`) | **`99.95%`** | **`1 / 2,813`** | `0.71 f` / `0.036 s` | `1,250` (`100.0%`) | `77.0 / 140.1 ms` | `12.17` | `72.1 °C` |
-| **C — Conf-Only Retry (15% target)** | `94.45%` (`2,657`) | `0.0160` | `+9.58` | `95.28%` (`787`) | `99.85%` | `3 / 2,813` | `0.43 f` / `0.021 s` | `167` (`13.36%`) | `79.9 / 151.9 ms` | `13.04` | `71.2 °C` |
-| **D — Conf + Landmark Retry (15% target)** | **`94.53%`** (`2,659`) | **`0.0152`** | **`+12.24`** | **`95.28%`** (`787`) | `99.85%` | `3 / 2,813` | `0.43 f` / `0.021 s` | **`147`** (`11.76%`) | **`61.8 / 125.6 ms`** | **`15.79`** | `72.1 °C` |
-| **E — Published Standard (`main @ 50dac69`)** | `93.92%` (`2,642`) | `0.0152` | `+3.03` | `95.28%` (`787`) | `99.85%` | `3 / 2,813` | `0.43 f` / `0.021 s` | `33` (`2.64%`) | **`43.7 / 103.8 ms`** | **`19.20`** | `72.1 °C` |
-
-> **Realized Retry Count Disclosure:** Under frozen tuning thresholds, **D** executed **`147` retries (`11.76%`)** (`94` `uncertain_box`, `28` `landmark_instability`, `22` `dim_or_motion_probe`, `2` `subthresh_candidate`, `1` `track_lost`) versus **`167` retries (`13.36%`)** for **C** (`-20` calls, `-1.60 pp`). Because realized retry counts differed, this is **not** an exact equal-count tie—rather, **D strictly Pareto-dominated C** by recovering more faces (`2,659` vs `2,657`), achieving higher recovery efficiency (`+12.24` vs `+9.58` extra TPs per 100 secondary calls), lower FPPI (`0.0152` vs `0.0160`), cutting normal-scene retries by `59%` (`7` vs `17`), and running **`+2.75 FPS` faster** (`15.79` vs `13.04 FPS`) on the Pi.
-
-### Detection Recall by Difficulty Category (Held-Out Split)
-
-| Category | Frames | GT Faces | A (500M) | E (Std) | C (Conf) | D (Conf+LM) | B (2.5G) | D Retries |
+| Mode *(Thresholds)* | Det Recall (`IoU≥0.50`, `n=2,813`) | FPPI | Extra TPs vs. A (/100 calls) | Enrolled Correct ID (`n=826`) | Unenrolled Detected & Rejected *(Missed Det)* | False IDs (`n=2,813`) | Executed Retries (`n=1,250`) | Pi Timing Sample (`n=200`, Med / p95 / FPS) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Normal** | `220` | `188` | `99.47%` | `99.47%` | `99.47%` | `99.47%` | `100.00%` | `3.18%` *(vs C `7.73%`)* |
-| **Dim Light** | `300` | `671` | `98.66%` | `98.81%` | `98.81%` | `98.81%` | `99.70%` | `14.00%` |
+| **A — Always SCRFD-500M** | `93.89%` (`2,641`) | `0.0152` | — | `95.28%` (`787`) | `1,812 / 1,815` (`99.83%`) *(`172` missed)* | `3` | `0` (`0.00%`) | `42.6 / 98.2 ms` · **`21.04 FPS`** |
+| **B — Always SCRFD-2.5G** | **`98.08%`** (`2,759`) | **`0.0056`** | `+118` (`+9.44`) | `94.79%` (`783`) | `1,932 / 1,933` (`99.95%`) *(`54` missed)* | **`1`** | `1,250` (`100.0%`) | `77.0 / 140.1 ms` · `12.17 FPS` |
+| **C — Conf-Only (`conf<0.85`, 15% cap)** | `94.45%` (`2,657`) | `0.0160` | `+16` (`+9.58`) | `95.28%` (`787`) | `1,828 / 1,831` (`99.84%`) *(`156` missed)* | `3` | `167` (`13.36%`) | `79.9 / 151.9 ms` · `13.04 FPS` |
+| **D — Conf+LM (`conf<0.75, I≥0.03`, 15% cap)** | `94.53%` (`2,659`) | `0.0152` | `+18` (`+12.24`) | `95.28%` (`787`) | `1,830 / 1,833` (`99.84%`) *(`154` missed)* | `3` | `147` (`11.76%`) | `61.8 / 125.6 ms` · `15.79 FPS` |
+| **E — Published Standard (`main @ 50dac69`)** | `93.92%` (`2,642`) | `0.0152` | `+1` (`+3.03`) | `95.28%` (`787`) | `1,813 / 1,816` (`99.83%`) *(`171` missed)* | `3` | `33` (`2.64%`) | `43.7 / 103.8 ms` · **`19.20 FPS`** |
+| *Isolation Control: **C_matched (`conf<0.75`, 15% cap)*** | *`94.49%` (`2,658`)* | *`0.0152`* | *`+17` (`+13.08`)* | *`95.28%` (`787`)* | *`1,829 / 1,832` (`99.84%`) (`155` missed)* | *`3`* | *`130` (`10.40%`)* | *offline policy isolation* |
+
+*Peak SoC temperature during the separate 200-frame Pi timing runs ranged from `65.6 °C` (A) to `71.2–72.1 °C` (B–E). Mean time-to-first-correct-identity across the 7 enrolled tracks was `0.43` frames (`0.021 s` @ 20 FPS) for A, C, D, E and `0.71` frames (`0.036 s`) for B.*
+
+### Critical Interpretation of Unequal Retries & Matched-Threshold Isolation
+
+1. **Modest Absolute Gain & Unequal Retry Counts (`C` vs. `D`):** At the 15% target budget under frozen tuning-calibrated thresholds, **D** (`conf < 0.75`, `I ≥ 0.03`) executed **`147` retries (`11.76%`)** vs. **`167` retries (`13.36%`)** for **C** (`conf < 0.85`)—an **unequal realized retry count (`-20` calls)**—and recovered only **`+2` additional reference detections** over **C** (`2,659` vs. `2,657` out of `2,813`, `+0.08 pp`), with identical enrolled identification (`787/826 = 95.28%`) and identical false IDs (`3/2,813`).
+2. **Matched-Threshold Isolation (`C_matched` vs. `D` at identical `conf < 0.75` and `3/20` cap):** When the confidence threshold is held strictly identical at `0.75` to isolate landmark instability alone, confidence-only **`C_matched`** already achieves **`2,658` TPs (`94.49%`, `+17` over 500M)** in **`130` retries (`10.40%`, `+13.08` extra TPs/100 calls)**. Enabling landmark instability (`D`) adds `28` landmark-triggered frames (`+17` net extra retries: `130 → 147`) and recovers only **`+1` additional reference detection** (`2,658 → 2,659`, `+0.04 pp`, `+12.24` extra TPs/100 calls, `0` enrolled ID change).
+3. **Honest Conclusion (No Overclaiming):** Most of **D**'s lower retry rate and higher timing FPS relative to tuning-calibrated **C** came from **D's stricter confidence threshold (`0.75` vs. `0.85`)**, not from landmark instability independently outperforming confidence. On this sample size (`1,250` frames, `+1` to `+2` detections), we make **no claim of statistical significance or universal superiority** for landmark-instability retries.
+4. **Promotion Decision:** Retain published **Standard (`E`)** as the default production preset (`19.20 FPS` on the 200-frame Pi timing sample vs. `15.79 FPS` for `D`, with identical `95.28%` enrolled ID rate), and keep landmark-aware adaptive model selection as a reproducible, opt-in research capability.
+
+### Detection Recall by Difficulty Category (Offline 1,250-Frame Evaluation)
+
+| Category | Frames | Ref Faces | A (500M) | E (Std) | C (`0.85`) | D (`0.75+LM`) | B (2.5G) | D Retries |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Normal** | `220` | `188` | `99.47%` | `99.47%` | `99.47%` | `99.47%` | `100.00%` | `3.18%` *(C `7.73%`)* |
+| **Dim Light (`0.25×`)** | `300` | `671` | `98.66%` | `98.81%` | `98.81%` | `98.81%` | `99.70%` | `14.00%` |
 | **Distant / Small** | `100` | `400` | `99.50%` | `99.50%` | `99.50%` | `99.50%` | `100.00%` | `15.00%` |
 | **Head Rotation** | `140` | `161` | `86.96%` | `86.96%` | `86.96%` | `86.96%` | `86.96%` | `10.00%` |
 | **Occlusion (`38%`)** | `160` | `423` | `93.38%` | `93.38%` | `93.62%` | `93.62%` | `95.27%` | `15.00%` |
-| **Multi-Face** | `240` | `970` | `88.56%` | `88.56%` | `90.00%` | **`90.21%`** | `98.87%` | `15.00%` |
+| **Multi-Face** | `240` | `970` | `88.56%` | `88.56%` | `90.00%` | `90.21%` | `98.87%` | `15.00%` |
 | **Empty Control** | `90` | `0` | `0.000 FPPI` | `0.000 FPPI` | `0.000 FPPI` | `0.000 FPPI` | `0.000 FPPI` | `10.00%` |
 
 ![Detection Recall vs On-Board Processing Speed](assets/chart_recall_vs_fps.png)
@@ -99,51 +112,81 @@ flowchart LR
 
 ![Detection Recall by Difficulty Category](assets/chart_category_breakdown.png)
 
-### Promotion Decision (Why Published Standard `E` Remains Default)
-
-- **D** clearly outperformed **C** on detection efficiency (`+12.24` vs `+9.58` extra TPs/100 calls) and on-board speed (`15.79` vs `13.04 FPS`) while maintaining equal/higher recall and ID accuracy across every swept budget (`5%, 10%, 15%, 20%, 30%`).
-- However, compared to the **current published Standard baseline (`E`)**, promoting `D` at `15%` budget would trade **`3.41 FPS`** (`19.20 → 15.79 FPS`) and **`+21.8 ms` p95 latency** (`103.8 → 125.6 ms`) on multi-category workloads for **`+0.61 pp`** detection recall (`93.92% → 94.53%`) and **`+0.00 pp`** end-to-end enrolled identification gain (`95.28%` tie).
-- **Decision:** Retain published **Standard (`E`)** as the default production preset to preserve ~20 FPS real-time performance, and retain **Landmark-Aware Adaptive Model Selection (`D`)** as a verified opt-in research capability and reproducible benchmark.
-
 ---
 
-## 6. Phase 2 Results — Quality- & Diversity-Aware Multi-Sample Enrollment
+## 6. Phase 2 Results — Strengthened 5-Baseline Quality- & Diversity-Aware Enrollment
 
-Using six lightweight, non-neural CV signals (`src/scrfd_edge/enrollment_quality.py`: face bounding-box size, detection confidence, Laplacian sharpness variance, face-ROI brightness/contrast, 5-landmark roll & yaw-asymmetry proxy, and cosine redundancy `>= 0.90` against existing/staged embeddings), we compared three enrollment strategies on **identical mixed-quality candidate pools** (`7` enrolled + `3` unenrolled identities, `501` enrolled + `152` unenrolled = `653` held-out queries, fixed `SCRFD-500M` + `w600k_mbf` + cosine `>= 0.45`, selection strictly independent of evaluation queries).
+### Identity Audit & Root Cause of the Original `44` Wrong Identifications
 
-*Reproducible command: `PYTHONPATH=src python scripts/benchmark_enrollment_quality.py`.*
+Manual visual inspection of aligned candidate/query contact sheets and clean pairwise ArcFace cosine matrices uncovered a critical dataset defect in our initial pilot: Intel's `head-pose-face-detection-male.mp4` (`HeadPose_Male`, no glasses) and `face-demographics-walking*.mp4` (`Walker_A`, with glasses) depict the **same physical actor** (clean cross-clip ArcFace cosine = **`0.6921`**, well above the `0.45` threshold). Enrolling both clips under two different names caused **44 / 44 (100%)** of the original wrong identifications in `B_ordinary_multi_3`: `Walker_A`'s unguided initial burst (`f=48, 50, 51`) consisted of tiny, blurry far-away walking crops (`q = 0.39–0.41`), so close-up `Walker_A` test frames scored higher similarity to `HeadPose_Male`'s sharp close-up enrollment crops than to `Walker_A`'s own distant crops.
 
-| Enrollment Strategy | Samples / ID (`K`) | Correct ID Rate (`n=501`) | Enrolled Unknown Rate | Unenrolled Rejection (`n=152`) | False IDs (`n=653`) | Overhead / Sample (Med / p95) |
+In the verified benchmark below, duplicate `HeadPose_Male` is replaced with the visually distinct **`FourP_Left`** identity so all **7 enrolled** (`HeadPose_Female`, `FourP_Left`, `Walker_A`, `Walker_D`, `Daniel`, `Kristen`, `Driver_1`) and **3 unenrolled** (`Johnny`, `Sara`, `Vidyo1_Right`) identities are confirmed distinct (all cross-identity clean cosines `< 0.35`). With duplicate labels removed, **all five strategies produce `0` wrong names and `0` unenrolled false accepts**.
+
+### Five-Baseline Ablation on Both Candidate Pools (`K = 3`, Gallery Size = `21`, Cosine `≥ 0.45`)
+
+Evaluated across `445` enrolled + `152` unenrolled held-out queries (`SCRFD-500M` + `w600k_mbf`, selection strictly independent of evaluation queries; `0.40 ms` median / `0.44 ms` p95 quality-assessment overhead per sample). Reproducible command: `PYTHONPATH=src python scripts/benchmark_enrollment_quality.py`.
+
+#### Condition 1 — Controlled Mixed-Quality Stress Pools (`67` candidates, synthetic blur/dim on early burst)
+
+| Strategy (`K = 3`, `21` gallery vectors) | Micro Correct ID (`n=445`) | Macro-Avg ID Acc (7 IDs) | Enrolled Wrong Name | Enrolled Unknown | Unenrolled False Accept (`n=152`) | Unenrolled Rejection |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **A — Single-Image Enrollment** | `1` | `66.07%` (`331`) | `24.55%` (`123`) | `100.00%` | `47 / 653` | `0.00 ms` |
-| **B — Ordinary Multi-Sample (Unguided Burst)** | `3` | `68.06%` (`341`) | `23.15%` (`116`) | `100.00%` | `44 / 653` | `0.00 ms` |
-| **C — Quality & Diversity-Aware Multi-Sample** | `3` | **`85.03%`** (`426`) | **`14.77%`** (`74`) | **`100.00%`** | **`1 / 653`** | **`0.42 / 0.46 ms`** |
+| **A — First 3 Valid Photos** | `72.13%` (`321`) | `65.85%` | `0` | `124` | `0` | `100.00%` |
+| **B — Random 3 (`100` seeded trials)** | `83.44% ± 2.36%`<br/>*(95% `[77.51%, 85.84%]`)* | `82.75% ± 3.48%`<br/>*(95% `[73.26%, 85.78%]`)* | `0.00` | `73.7` | `0.00` | `100.00%` |
+| **C — Evenly Spaced 3** | `84.49%` (`376`) | `84.57%` | `0` | `69` | `0` | `100.00%` |
+| **D — Quality-Only 3** *(no diversity)* | **`84.94%`** (`378`) | `84.64%` | `0` | **`67`** | `0` | `100.00%` |
+| **E — Quality + Diversity 3** *(ours)* | **`84.94%`** (`378`) | **`85.12%`** | `0` | **`67`** | `0` | `100.00%` |
 
-- **Key Gain:** At the exact same gallery budget (`K = 3`, `21` total FAISS vectors), quality + diversity selection improved held-out identification accuracy by **`+16.97 pp`** over ordinary multi-sample enrollment (`68.06% → 85.03%`) and reduced false identifications by **`97.7%`** (`44 → 1` out of `653` queries) while flagging `41/67` warning candidates (`24` low-quality + `17` redundant skipped) at just **`0.42 ms`** median overhead per sample.
-- **Operator UX Integration:** Integrated directly into `POST /api/enroll/preview` and the Register Person GUI (including Multi-Face Picker cards) as **non-blocking, human-understandable guidance** (`Good sample`, `Move closer`, `Improve lighting`, `Face too blurry`, `Hold still`, `Similar sample already registered — try a different angle`) so legitimate enrollments are never blocked and existing galleries remain 100% compatible.
+#### Condition 2 — Original Unmodified Candidate Frames (`68` candidates, synthetic blur/dimming DISABLED)
 
-![Quality and Diversity-Aware Enrollment Ablation](assets/chart_enrollment_ablation.png)
+| Strategy (`K = 3`, `21` gallery vectors) | Micro Correct ID (`n=445`) | Macro-Avg ID Acc (7 IDs) | Enrolled Wrong Name | Enrolled Unknown | Unenrolled False Accept (`n=152`) | Unenrolled Rejection |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **A — First 3 Valid Photos** | `72.36%` (`322`) | `66.03%` | `0` | `123` | `0` | `100.00%` |
+| **B — Random 3 (`100` seeded trials)** | `83.24% ± 2.43%`<br/>*(95% `[76.96%, 85.96%]`)* | `82.42% ± 3.73%`<br/>*(95% `[72.03%, 85.75%]`)* | `0.00` | `74.6` | `0.00` | `100.00%` |
+| **C — Evenly Spaced 3** | `84.27%` (`375`) | `83.67%` | `0` | `70` | `0` | `100.00%` |
+| **D — Quality-Only 3** *(no diversity)* | **`84.94%`** (`378`) | `84.64%` | `0` | **`67`** | `0` | `100.00%` |
+| **E — Quality + Diversity 3** *(ours)* | **`84.94%`** (`378`) | **`85.12%`** | `0` | **`67`** | `0` | `100.00%` |
+
+#### Per-Identity Correct Identification Rates (Unmodified Pools; Mixed-Quality Pools Identical for D & E)
+
+| Identity (`n` queries) | A: First 3 | B: Random 3 (Mean ± SD) | C: Evenly Spaced 3 | D: Quality-Only 3 | E: Quality + Diversity 3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `HeadPose_Female` (`112`) | `96.43%` | `95.13% ± 2.07%` | `96.43%` | **`96.43%`** | `92.86%` |
+| `FourP_Left` (`56`) | `100.00%` | `100.00% ± 0.00%` | `100.00%` | `100.00%` | `100.00%` |
+| `Walker_A` (`47`) | `65.96%` | `96.11% ± 11.19%` | `100.00%` | **`100.00%`** | **`100.00%`** |
+| `Walker_D` (`39`) | `7.69%` | `85.56% ± 24.41%` | `89.74%` | **`97.44%`** | **`97.44%`** |
+| `Daniel` (`58`, cross-clip `vidyo4→1`) | `15.52%` | `21.14% ± 1.65%` | `18.97%` | `15.52%` | **`22.41%`** |
+| `Kristen` (`56`) | `100.00%` | `98.98% ± 4.96%` | `100.00%` | `100.00%` | `100.00%` |
+| `Driver_1` (`77`) | `76.62%` | `80.04% ± 2.79%` | `80.52%` | **`83.12%`** | **`83.12%`** |
+| **Macro-Average (7 IDs)** | `66.03%` | `82.42% ± 3.73%` | `83.67%` | `84.64%` | **`85.12%`** |
+
+### Honest Assessment of Generalization & Independent Contributions
+
+1. **Generalization Against Stronger Baselines:** Even on **100% unmodified source frames**, an unguided initial burst (`A: First 3`) scores only `72.36%` micro / `66.03%` macro because walking-approach and profile-entry frames (`Walker_A`, `Walker_D`, `Driver_1`) are naturally degraded. Stronger temporal/random baselines (`B: Random 3` at `83.24%–83.44%`; `C: Evenly Spaced 3` at `84.27%–84.49%`) recover **most** of the gap over `A`. Relative to those stronger baselines, **`D` and `E` still achieve the best overall accuracy (`84.94%` micro, `85.12%` macro for `E`)** deterministically and identically across both pools, eliminating random-sampling downside risk (where the bottom of `B`'s 95% interval falls to `76.96%` micro / `72.03%` macro).
+2. **Independent Contribution of Quality (`D` vs. `B`/`C`):** Quality scoring alone accounts for the **majority of the improvement over stronger baselines**: `+1.50 to +1.70 pp` micro (`+1.89 to +2.22 pp` macro) over random sampling and `+0.45 to +0.67 pp` micro (`+0.07 to +0.97 pp` macro) over evenly spaced sampling—most clearly on `Walker_D` (`89.74% → 97.44%` on unmodified pools) and `Driver_1` (`80.52% → 83.12%`). Quality selection is also completely insensitive to the early-frame synthetic blur/dimming perturbation (`84.94%` identical on both pools).
+3. **Independent Contribution of Diversity (`E` vs. `D`):** Embedding-diversity selection yields a **small, mixed, identity-dependent effect**: it ties `D` on micro accuracy (`378/445 = 84.94%` on both pools) and lifts macro accuracy by **`+0.48 pp`** (`84.64% → 85.12%`)—helping cross-clip `Daniel` (`15.52% → 22.41%`, `+4` queries) by preventing quality-only collapse onto 3 near-identical frames (`[2,0,1]` → `[2,5,9]`), while trading `-4` queries on `HeadPose_Female` (`96.43% → 92.86%`).
+
+![Strengthened 5-Baseline Enrollment Ablation](assets/chart_enrollment_ablation.png)
 
 ---
 
-## 7. Phase 3 Live 720p @ 20 FPS Streamed HTTPS Verification (Orange Pi 5 Pro)
+## 7. Smart Enrollment GUI Integration & Live Verification
 
-Verified end-to-end on `feat/adaptive-detection-quality-enrollment` through the actual FastAPI HTTPS server with Chromium open (`1440×900`, `6T` detector / `4T` embedder CPU FP32, spinning disabled, published Standard default retained):
+The exact `select_quality_diverse_samples()` algorithm evaluated above is integrated into the operator console as an optional **Smart Enrollment** workflow (`POST /api/enroll/select-best`, strictly enforcing admin RBAC, CSRF, and per-session staged-token ownership) alongside the preserved **Manual Enrollment** and **Multi-Face Picker** flows:
 
-| Live 720p @ 20 FPS Replay Scenario | Incoming Frames | Processed / Displayed | Dropped Frames | All-Incoming Coverage | Displayed FPS (Worker / Eff.) | Latency (Med / p95) | Outcome & Reliability |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **1. Single-Person Doorway (`60.0 s`)** | `1,208` | `1,127` / `1,127` | `80` (`6.62%`) | `93.3%` | **`19.49`** / `18.78` | `34.1 / 99.9 ms` | `Walker_A` (`0.315 s`), `Walker_B` (`0.668 s`), `Walker_D` (`0.470 s`); `0` wrong IDs; peak `68.4 °C` |
-| **2. Multi-Person Crossing (`20.1 s`, 3 faces)** | `424` | `309` / `309` | `114` (`26.89%`) | `72.9%` | **`15.84`** / `15.38` | `58.6 / 117.6 ms` | Matched `Daniel` & `Marcus`, unenrolled stayed `Unknown`; **`0` wrong names** |
-| **3. Unknown-Person Only (`10.0 s`)** | `242` | `88` / `88` | `152` | `36.4%` *(fresh checks)* | — | — | **`0` false IDs** across `61` live polls (`100%` rejected) |
-| **4. Live Registration + Fresh Re-Entry** | live | live | — | — | — | — | 1st capture: **`Good sample`**; 2nd duplicate capture: **`Similar sample already registered — try a different angle`**; instant FAISS reload matched `Daniel` in **`0.368 s`** on re-entry (`0` stream restarts) |
-| **5. Empty-Scene Control (`10.0 s`)** | `217` | `186` / `185` | `30` (`13.82%`) | `85.7%` | **`18.20`** | p95 `119.0 ms` | **`0` false face boxes**, **`0` false IDs** |
+1. Operator opens **Register Person** and selects **Manual Enrollment** or **Smart Enrollment (`Best 3`)**.
+2. Operator uploads or captures 5–10 candidate frames while immediate quality badges flag blur, dim lighting, small faces, or near-duplicates.
+3. Clicking **`Select Best 3`** runs server-side `select_and_explain_samples()`, visually highlights the top 3 selected cards (`Selected #1 / #2 / #3`), dims excluded cards (`Excluded`), and explains every choice using sharpness, lighting, pose, and cosine diversity.
+4. Operator may override any card (`Include` / `Exclude`) before saving; **`Register & Activate`** persists **only** the confirmed selected samples into SQLite + FAISS and discards unselected staging tokens immediately without restarting the live stream.
 
-*Browser health across all five live replay scenarios: **`0` console errors** and **`0` HTTP `>=400` responses**.*
+![Smart Enrollment GUI showing 3 selected and 3 excluded candidate samples with quality and diversity explanations](assets/smart-enrollment-preview.png)
+*Sanitized Chromium capture (`1440×900`) on public Derf `vidyo4` footage: 6 staged candidates (blur, dim, near-duplicate, and diverse sharp angles) automatically narrowed to the 3 highest-utility samples with operator override controls. Live Chromium verification confirmed: unenrolled face shown as `Unknown` → Smart Enrollment selected 3 of 6 → operator `Exclude`/`Include` override worked → exactly `3` sample JPEGs written to SQLite/FAISS (excluded candidates discarded) → immediate live match in **`0.513 s`** without restarting the stream → Manual Enrollment preserved → 15 s 720p doorway replay regression held **`19.82` displayed FPS** (`3` dropped frames) with **`0` console errors** and **`0` HTTP `>=400` responses**.*
 
 ---
 
 ## 8. Limitations & Honest Conclusion
 
 1. **NPU Hardware Blocker (Draft PR #4):** RK3588 NPU adaptive INT8/FP16 evaluation remains unmeasured due to board voltage-regulator probe failure (`rk860-regulator 2-0042` / `fdab0000.npu` deferred probe); all results here strictly evaluate CPU FP32 adaptive model selection (`SCRFD-500M` → `SCRFD-2.5G`).
-2. **Oracle GT Boxes for Video Clips:** Per-frame video GT boxes are derived from `SCRFD-10G (640×640)` on uncorrupted source frames rather than manual frame-by-frame human annotation (human-annotated WIDER FACE 3,226-image benchmarks are reported separately in `README.md`).
-3. **Adaptive Selection Ceiling vs. Enrollment Leverage:** On our multi-category held-out split, landmark-aware adaptive detector selection (`D`) clearly improved secondary-detector efficiency over confidence-only retries (`+12.24` vs `+9.58` extra TPs/100 calls; `15.79` vs `13.04 FPS`), proving the signal is genuinely informative. However, because `SCRFD-500M` + temporal recognition memory already achieves `95.28%` enrolled identification on detected faces, the largest end-to-end recognition gain (`+16.97 pp` accuracy, `-97.7%` false IDs) came from **Phase 2's lightweight quality- and diversity-aware enrollment** at virtually zero compute cost (`0.42 ms`).
+2. **Model-Generated Video Reference Pseudo-Labels:** Phase 1 video-sequence scoring uses `SCRFD-10G (640×640)` boxes and clean-frame `ArcFace` identity pseudo-labels rather than manual frame-by-frame human annotations (independently human-annotated WIDER FACE 3,226-image benchmarks are reported separately in `README.md`).
+3. **Honest Takeaway for Defense:**
+   - **Phase 1 (Negative/Null Isolation Finding):** Landmark-aware adaptive detection (`D`) is causally safe and cleanly implemented, but matched-threshold isolation (`conf < 0.75`, `3/20` cap) shows landmark instability adds only `+1` reference detection (`2,658 → 2,659`) for `+17` extra retries (`130 → 147`) and `0` ID gain. Retaining published **Standard (`E`)** preserves ~20 FPS live responsiveness.
+   - **Phase 2 (Practical & Verified Contribution):** Lightweight CV quality scoring (`0.40 ms`/sample) paired with optional embedding-diversity selection reliably prevents poor unguided enrollment bursts (`72.36% → 84.94%` on unmodified pools, zero random-trial downside variance, `0` false IDs) and ships directly inside the operator console's optional **Smart Enrollment** workflow.

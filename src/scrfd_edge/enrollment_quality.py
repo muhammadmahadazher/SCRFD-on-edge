@@ -309,3 +309,90 @@ def select_quality_diverse_samples(
         "skipped_low_quality": skipped_low_quality,
         "skipped_redundant": skipped_redundant,
     }
+
+
+def _describe_quality_strengths(rep: EnrollmentQualityReport) -> str:
+    m = rep.metrics
+    tags: list[str] = []
+    if float(m.get("sharpness_laplacian", 0.0)) >= DEFAULT_QUALITY_CONFIG.min_sharpness_laplacian * 1.4:
+        tags.append("sharp")
+    luma = float(m.get("mean_luma", 0.0))
+    contrast = float(m.get("contrast_std", 0.0))
+    if (
+        DEFAULT_QUALITY_CONFIG.min_mean_luma <= luma <= DEFAULT_QUALITY_CONFIG.max_mean_luma
+        and contrast >= DEFAULT_QUALITY_CONFIG.min_contrast_std
+    ):
+        tags.append("well-lit")
+    if (
+        abs(float(m.get("pose_roll_deg", 0.0))) <= 12.0
+        and float(m.get("pose_yaw_asym", 0.0)) <= 0.25
+    ):
+        tags.append("frontal")
+    if float(m.get("face_min_px", 0.0)) >= DEFAULT_QUALITY_CONFIG.min_good_face_px * 1.25:
+        tags.append("clear size")
+    return ", ".join(tags[:3]) if tags else "balanced quality"
+
+
+def select_and_explain_samples(
+    candidates: Sequence[tuple[EnrollmentQualityReport, np.ndarray]],
+    k: int = 3,
+    *,
+    redundant_cosine_thresh: float = 0.90,
+    diversity_weight: float = 0.35,
+) -> tuple[list[int], list[dict[str, Any]], dict[str, int]]:
+    """Run select_quality_diverse_samples() and produce operator-facing explanations per candidate."""
+    selected, stats = select_quality_diverse_samples(
+        candidates,
+        k=k,
+        redundant_cosine_thresh=redundant_cosine_thresh,
+        diversity_weight=diversity_weight,
+    )
+    if not candidates:
+        return [], [], stats
+
+    unit_embs = [l2_normalize(emb) for _, emb in candidates]
+    rank_map = {idx: rank for rank, idx in enumerate(selected, start=1)}
+
+    decisions: list[dict[str, Any]] = []
+    for i, (rep, _emb) in enumerate(candidates):
+        rank = rank_map.get(i)
+        is_sel = rank is not None
+        strengths = _describe_quality_strengths(rep)
+        if is_sel:
+            prior = [j for j in selected if rank_map[j] < rank]
+            max_sim = (
+                max(float(np.dot(unit_embs[i], unit_embs[j])) for j in prior)
+                if prior
+                else None
+            )
+            if rank == 1:
+                reason = f"Highest-quality anchor ({strengths})"
+            elif max_sim is not None and max_sim < 0.82:
+                reason = f"High utility + distinct angle ({strengths}; cos {max_sim:.2f})"
+            elif max_sim is not None:
+                reason = f"Strong quality + viewpoint variety ({strengths}; cos {max_sim:.2f})"
+            else:
+                reason = f"Selected ({strengths})"
+        else:
+            max_sim = max(float(np.dot(unit_embs[i], unit_embs[j])) for j in selected)
+            if max_sim >= redundant_cosine_thresh:
+                reason = f"Near-duplicate of selected sample (cos {max_sim:.2f})"
+            elif rep.status == "warning":
+                reason = f"Lower quality — {rep.headline.lower()}"
+            else:
+                reason = f"Lower combined quality + diversity rank (cos {max_sim:.2f})"
+
+        decisions.append(
+            {
+                "index": i,
+                "selected": is_sel,
+                "rank": rank,
+                "quality_score": round(float(rep.quality_score), 4),
+                "headline": rep.headline,
+                "status": rep.status,
+                "reason": reason,
+                "max_similarity_to_selected": round(max_sim, 4) if max_sim is not None else None,
+            }
+        )
+
+    return selected, decisions, stats

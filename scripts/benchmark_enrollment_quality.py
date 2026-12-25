@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
-"""Phase 2 Benchmark: Quality- and Diversity-Aware Multi-Sample Enrollment (A vs B vs C).
+"""Phase 2 Benchmark: Strengthened 5-Baseline Quality- and Diversity-Aware Enrollment Ablation.
 
-Compares three enrollment strategies from IDENTICAL candidate pools (independent of evaluation queries):
-  A — Single-image enrollment (K=1, first valid capture)
-  B — Ordinary multi-sample enrollment (K=3, first 3 valid captures — typical burst capture)
-  C — Quality & diversity-aware multi-sample enrollment (K=3, selected via lightweight CV quality + cosine diversity)
+Compares FIVE equal-budget (K=3) enrollment strategies from IDENTICAL candidate pools
+(strictly independent of held-out evaluation queries) at fixed cosine threshold 0.45:
 
-Fixed across all three modes:
-  - Detector: SCRFD-500M (640x384, CPU FP32)
-  - Embedder: w600k_mbf.onnx (512-D ArcFace MobileFaceNet)
-  - Match threshold: cosine >= 0.45
-  - Held-out evaluation query frames (strictly separate from enrollment candidate pools)
+  A — First three valid photographs (indices [0, 1, 2], unguided initial burst)
+  B — Three uniformly random photographs (100 deterministic seeded trials; mean, std, 95% empirical interval)
+  C — Three evenly spaced photographs across the candidate pool
+  D — Three highest-quality photographs WITHOUT diversity scoring (pure CV quality_score)
+  E — Combined quality + embedding-diversity selection (select_quality_diverse_samples)
+
+Evaluated on TWO candidate-pool conditions using the exact same 7 visually verified distinct
+enrolled identities, 3 distinct unenrolled identities, and identical held-out evaluation queries:
+  1. mixed_quality_stress: controlled stress test with synthetic blur/dimming on early frames
+  2. unmodified_frames:    original unmodified source video frames (no synthetic blur/dimming)
+
+Identity Audit Note:
+  Manual visual and embedding inspection of the initial PR #11 pilot revealed that Intel's
+  `head-pose-face-detection-male.mp4` (`HeadPose_Male`) and `face-demographics-walking*.mp4`
+  (`Walker_A`) depict the SAME actor (without vs. with glasses; clean cross-clip ArcFace
+  cosine = 0.6921). That duplicate identity label accounted for 44/44 (100%) of the original
+  wrong identifications under unguided enrollment. In this verified benchmark, `HeadPose_Male`
+  is replaced by the visually distinct `FourP_Left` identity so all 7 enrolled and 3 unenrolled
+  identities are confirmed distinct (all cross-identity clean cosines < 0.35).
 """
 
 from __future__ import annotations
@@ -50,7 +62,10 @@ def detect_best_face(
 ) -> Detection | None:
     nchw, lb = preprocess_image_nchw(bgr, (640, 384))
     raw = det_backend.infer_raw(np.empty((0, 0, 3), dtype=np.uint8), nchw)
-    dets = remap_detections(decode_scrfd_outputs(raw, (640, 384), conf_threshold=conf_thresh, nms_threshold=0.40), lb)
+    dets = remap_detections(
+        decode_scrfd_outputs(raw, (640, 384), conf_threshold=conf_thresh, nms_threshold=0.40),
+        lb,
+    )
     if x_range is not None:
         dets = [d for d in dets if x_range[0] <= 0.5 * (d.bbox[0] + d.bbox[2]) <= x_range[1]]
     dets = [d for d in dets if min(float(d.bbox[2] - d.bbox[0]), float(d.bbox[3] - d.bbox[1])) >= 24.0]
@@ -85,26 +100,26 @@ def read_frames_sequential_720(vid_path: Path, target_indices: list[int]) -> dic
     return out
 
 
-def extract_pool_candidates(
+def extract_pool_candidates_from_frames(
     det_backend: OnnxCpuBackend,
     embedder: ArcFaceOnnxEmbedder,
-    vid_path: Path,
+    frames_map: dict[int, np.ndarray],
     frame_specs: list[tuple[int, str]],
     *,
     x_range: tuple[float, float] | None = None,
+    apply_degradations: bool = True,
 ) -> list[tuple[EnrollmentQualityReport, np.ndarray]]:
-    """Build a realistic mixed-quality candidate pool (burst duplicates, slight dim/blur, diverse angles)."""
-    frames_map = read_frames_sequential_720(vid_path, [fi for fi, _ in frame_specs])
     pool: list[tuple[EnrollmentQualityReport, np.ndarray]] = []
     for fidx, degrade in frame_specs:
         f = frames_map.get(fidx)
         if f is None:
             continue
         f = f.copy()
-        if degrade == "blur":
-            f = cv2.GaussianBlur(f, (9, 9), 0)
-        elif degrade == "dim":
-            f = np.clip(f.astype(np.float32) * 0.30, 0, 255).astype(np.uint8)
+        if apply_degradations:
+            if degrade == "blur":
+                f = cv2.GaussianBlur(f, (9, 9), 0)
+            elif degrade == "dim":
+                f = np.clip(f.astype(np.float32) * 0.30, 0, 255).astype(np.uint8)
         det = detect_best_face(det_backend, f, conf_thresh=0.40, x_range=x_range)
         if det is None:
             continue
@@ -115,16 +130,15 @@ def extract_pool_candidates(
     return pool
 
 
-def extract_eval_queries(
+def extract_eval_queries_from_frames(
     det_backend: OnnxCpuBackend,
     embedder: ArcFaceOnnxEmbedder,
-    vid_path: Path,
+    frames_map: dict[int, np.ndarray],
     frame_indices: list[int],
     *,
     x_range: tuple[float, float] | None = None,
     dim_gain: float | None = None,
 ) -> list[np.ndarray]:
-    frames_map = read_frames_sequential_720(vid_path, frame_indices)
     embs: list[np.ndarray] = []
     for fidx in frame_indices:
         f = frames_map.get(fidx)
@@ -140,14 +154,253 @@ def extract_eval_queries(
     return embs
 
 
+def evenly_spaced_indices(n: int, k: int = 3) -> list[int]:
+    if n <= k:
+        return list(range(n))
+    idxs = [int(round(v)) for v in np.linspace(0, n - 1, k)]
+    # Ensure strict uniqueness if n is tiny
+    seen: list[int] = []
+    for x in idxs:
+        if x not in seen:
+            seen.append(x)
+    for x in range(n):
+        if len(seen) >= k:
+            break
+        if x not in seen:
+            seen.append(x)
+    return seen[:k]
+
+
+def quality_only_indices(pool: list[tuple[EnrollmentQualityReport, np.ndarray]], k: int = 3) -> list[int]:
+    ranked = sorted(range(len(pool)), key=lambda i: pool[i][0].quality_score, reverse=True)
+    return ranked[: min(k, len(pool))]
+
+
+def evaluate_gallery(
+    gal: FaissFaceGallery,
+    enrolled_queries: dict[str, list[np.ndarray]],
+    unenrolled_queries: dict[str, list[np.ndarray]],
+    *,
+    threshold: float = 0.45,
+) -> dict[str, Any]:
+    enr_total = 0
+    enr_correct = 0
+    enr_wrong = 0
+    enr_unknown = 0
+    per_id: dict[str, dict[str, Any]] = {}
+
+    for name, q_list in enrolled_queries.items():
+        c = w = u = 0
+        wrong_targets: dict[str, int] = {}
+        for emb in q_list:
+            m = gal.query(emb, threshold=threshold)
+            if m.outcome == "match":
+                if m.label == name:
+                    c += 1
+                else:
+                    w += 1
+                    wrong_targets[m.label] = wrong_targets.get(m.label, 0) + 1
+            else:
+                u += 1
+        n = len(q_list)
+        enr_total += n
+        enr_correct += c
+        enr_wrong += w
+        enr_unknown += u
+        per_id[name] = {
+            "queries": n,
+            "correct": c,
+            "correct_rate": round(c / max(1, n), 4),
+            "unknown": u,
+            "wrong_name": w,
+            "wrong_targets": wrong_targets,
+        }
+
+    un_total = 0
+    un_rejected = 0
+    un_false = 0
+    per_unenrolled: dict[str, dict[str, Any]] = {}
+    for uname, q_list in unenrolled_queries.items():
+        rej = fa = 0
+        for emb in q_list:
+            m = gal.query(emb, threshold=threshold)
+            if m.outcome == "match":
+                fa += 1
+            else:
+                rej += 1
+        n = len(q_list)
+        un_total += n
+        un_rejected += rej
+        un_false += fa
+        per_unenrolled[uname] = {
+            "queries": n,
+            "rejected": rej,
+            "false_accepts": fa,
+            "rejection_rate": round(rej / max(1, n), 4),
+        }
+
+    macro_acc = float(np.mean([v["correct_rate"] for v in per_id.values()])) if per_id else 0.0
+    return {
+        "gallery_size": gal.size,
+        "enrolled_queries": enr_total,
+        "enrolled_correct": enr_correct,
+        "correct_id_rate": round(enr_correct / max(1, enr_total), 4),
+        "macro_avg_accuracy": round(macro_acc, 4),
+        "enrolled_wrong_name": enr_wrong,
+        "enrolled_unknown": enr_unknown,
+        "enrolled_unknown_rate": round(enr_unknown / max(1, enr_total), 4),
+        "unenrolled_queries": un_total,
+        "unenrolled_false_accepts": un_false,
+        "unenrolled_rejected": un_rejected,
+        "unenrolled_rejection_rate": round(un_rejected / max(1, un_total), 4),
+        "per_identity": per_id,
+        "per_unenrolled": per_unenrolled,
+    }
+
+
+def evaluate_pool_condition(
+    condition_name: str,
+    pools: dict[str, list[tuple[EnrollmentQualityReport, np.ndarray]]],
+    enrolled_queries: dict[str, list[np.ndarray]],
+    unenrolled_queries: dict[str, list[np.ndarray]],
+    *,
+    k: int = 3,
+    random_trials: int = 100,
+    threshold: float = 0.45,
+) -> dict[str, Any]:
+    names = list(pools.keys())
+
+    def build_and_eval(indices_by_id: dict[str, list[int]]) -> dict[str, Any]:
+        gal = FaissFaceGallery()
+        for nm in names:
+            for idx in indices_by_id[nm]:
+                gal.add(nm, pools[nm][idx][1])
+        return evaluate_gallery(gal, enrolled_queries, unenrolled_queries, threshold=threshold)
+
+    # A: First 3 valid photographs
+    idx_A = {nm: list(range(min(k, len(pools[nm])))) for nm in names}
+    res_A = build_and_eval(idx_A)
+
+    # B: Uniformly random 3 photographs across 100 deterministic seeded trials
+    trial_micro: list[float] = []
+    trial_macro: list[float] = []
+    trial_wrong: list[int] = []
+    trial_unk: list[int] = []
+    trial_un_fa: list[int] = []
+    trial_un_rej: list[float] = []
+    per_id_trial_rates: dict[str, list[float]] = {nm: [] for nm in names}
+
+    for seed in range(random_trials):
+        rng = np.random.default_rng(seed)
+        idx_R: dict[str, list[int]] = {}
+        for nm in names:
+            n_p = len(pools[nm])
+            idx_R[nm] = sorted(int(x) for x in rng.choice(n_p, size=min(k, n_p), replace=False))
+        r = build_and_eval(idx_R)
+        trial_micro.append(float(r["correct_id_rate"]))
+        trial_macro.append(float(r["macro_avg_accuracy"]))
+        trial_wrong.append(int(r["enrolled_wrong_name"]))
+        trial_unk.append(int(r["enrolled_unknown"]))
+        trial_un_fa.append(int(r["unenrolled_false_accepts"]))
+        trial_un_rej.append(float(r["unenrolled_rejection_rate"]))
+        for nm in names:
+            per_id_trial_rates[nm].append(float(r["per_identity"][nm]["correct_rate"]))
+
+    res_B = {
+        "trials": random_trials,
+        "gallery_size": sum(min(k, len(pools[nm])) for nm in names),
+        "enrolled_queries": res_A["enrolled_queries"],
+        "correct_id_rate": round(float(np.mean(trial_micro)), 4),
+        "correct_id_rate_std": round(float(np.std(trial_micro, ddof=1)), 4),
+        "correct_id_rate_ci95": [
+            round(float(np.percentile(trial_micro, 2.5)), 4),
+            round(float(np.percentile(trial_micro, 97.5)), 4),
+        ],
+        "macro_avg_accuracy": round(float(np.mean(trial_macro)), 4),
+        "macro_avg_accuracy_std": round(float(np.std(trial_macro, ddof=1)), 4),
+        "macro_avg_accuracy_ci95": [
+            round(float(np.percentile(trial_macro, 2.5)), 4),
+            round(float(np.percentile(trial_macro, 97.5)), 4),
+        ],
+        "enrolled_wrong_name_mean": round(float(np.mean(trial_wrong)), 2),
+        "enrolled_wrong_name_ci95": [
+            round(float(np.percentile(trial_wrong, 2.5)), 2),
+            round(float(np.percentile(trial_wrong, 97.5)), 2),
+        ],
+        "enrolled_unknown_mean": round(float(np.mean(trial_unk)), 2),
+        "unenrolled_queries": res_A["unenrolled_queries"],
+        "unenrolled_false_accepts_mean": round(float(np.mean(trial_un_fa)), 2),
+        "unenrolled_rejection_rate": round(float(np.mean(trial_un_rej)), 4),
+        "per_identity_mean_rate": {nm: round(float(np.mean(v)), 4) for nm, v in per_id_trial_rates.items()},
+        "per_identity_std_rate": {nm: round(float(np.std(v, ddof=1)), 4) for nm, v in per_id_trial_rates.items()},
+    }
+
+    # C: Evenly spaced 3 photographs
+    idx_C = {nm: evenly_spaced_indices(len(pools[nm]), k=k) for nm in names}
+    res_C = build_and_eval(idx_C)
+
+    # D: Top-3 highest-quality photographs WITHOUT diversity scoring
+    idx_D = {nm: quality_only_indices(pools[nm], k=k) for nm in names}
+    res_D = build_and_eval(idx_D)
+
+    # E: Combined quality + embedding-diversity selection (select_quality_diverse_samples)
+    idx_E: dict[str, list[int]] = {}
+    sel_stats_E: dict[str, Any] = {}
+    skipped_low_q = 0
+    skipped_red = 0
+    for nm in names:
+        t0 = time.perf_counter()
+        sel_idxs, st = select_quality_diverse_samples(pools[nm], k=k)
+        sel_ms = (time.perf_counter() - t0) * 1000.0
+        idx_E[nm] = sel_idxs
+        skipped_low_q += st["skipped_low_quality"]
+        skipped_red += st["skipped_redundant"]
+        sel_stats_E[nm] = {
+            "pool_size": len(pools[nm]),
+            "A_indices": idx_A[nm],
+            "C_indices": idx_C[nm],
+            "D_indices": idx_D[nm],
+            "E_indices": sel_idxs,
+            "select_ms": round(sel_ms, 3),
+            **st,
+        }
+    res_E = build_and_eval(idx_E)
+
+    # Summarize pool quality stats
+    total_cands = sum(len(p) for p in pools.values())
+    warn_cands = sum(1 for p in pools.values() for rep, _ in p if rep.status == "warning")
+    assess_ms = [float(rep.metrics["assess_ms"]) for p in pools.values() for rep, _ in p]
+
+    return {
+        "condition": condition_name,
+        "pool_summary": {
+            "total_candidates": total_cands,
+            "warning_candidates_flagged": warn_cands,
+            "E_skipped_low_quality": skipped_low_q,
+            "E_skipped_redundant": skipped_red,
+            "assess_overhead_median_ms": round(float(np.median(assess_ms)), 3) if assess_ms else 0.0,
+            "assess_overhead_p95_ms": round(float(np.percentile(assess_ms, 95)), 3) if assess_ms else 0.0,
+        },
+        "strategies": {
+            "A_first_3": res_A,
+            "B_random_3_100trials": res_B,
+            "C_evenly_spaced_3": res_C,
+            "D_quality_only_3": res_D,
+            "E_quality_diverse_3": res_E,
+        },
+        "selection_details": sel_stats_E,
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 2 Quality-Aware Multi-Sample Enrollment Benchmark")
+    parser = argparse.ArgumentParser(description="Phase 2 Strengthened 5-Baseline Enrollment Benchmark")
     parser.add_argument(
         "--datasets-dir",
         type=Path,
         default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/datasets"),
     )
     parser.add_argument("--models-dir", type=Path, default=Path("/home/hal/SCRFD-on-edge-phase6/models"))
+    parser.add_argument("--random-trials", type=int, default=100)
     parser.add_argument(
         "--out-json",
         type=Path,
@@ -162,9 +415,8 @@ def main() -> None:
     det_500m = OnnxCpuBackend(args.models_dir / "scrfd_500m_bnkps_640x384.onnx", intra_op_num_threads=6, allow_spinning=False)
     embedder = ArcFaceOnnxEmbedder(args.models_dir / "w600k_mbf.onnx", intra_op_num_threads=4, allow_spinning=False)
 
-    # 7 enrolled identities with SEPARATE candidate enrollment pools vs held-out evaluation query ranges/clips.
-    # Each candidate pool models realistic live enrollment: an initial burst (with slight blur/dim/redundant
-    # consecutive frames) followed by diverse clearer angles in the same 15-frame candidate window.
+    # 7 visually verified DISTINCT enrolled identities (HeadPose_Male removed because it is the same
+    # physical Intel actor as Walker_A; replaced with distinct FourP_Left).
     enrolled_specs = [
         {
             "name": "HeadPose_Female",
@@ -176,13 +428,13 @@ def main() -> None:
             "eval_x": None,
         },
         {
-            "name": "HeadPose_Male",
-            "pool_vid": intel / "head-pose-face-detection-male.mp4",
-            "pool_frames": [(15, "dim"), (16, "none"), (17, "none"), (18, "blur"), (45, "none"), (95, "none"), (160, "none"), (230, "none"), (310, "none"), (370, "none")],
-            "pool_x": None,
-            "eval_vid": intel / "head-pose-face-detection-male.mp4",
-            "eval_frames": list(range(450, 1450, 12)),
-            "eval_x": None,
+            "name": "FourP_Left",
+            "pool_vid": derf / "FourPeople_1280x720_60.webm",
+            "pool_frames": [(5, "dim"), (7, "none"), (8, "none"), (9, "blur"), (30, "none"), (65, "none"), (105, "none"), (145, "none"), (185, "none"), (220, "none")],
+            "pool_x": (0, 480),
+            "eval_vid": derf / "FourPeople_1280x720_60.webm",
+            "eval_frames": list(range(260, 590, 8)),
+            "eval_x": (0, 480),
         },
         {
             "name": "Walker_A",
@@ -231,149 +483,121 @@ def main() -> None:
         },
     ]
 
-    # 3 distinct unenrolled impostors (never in gallery!)
     unenrolled_specs = [
         ("Johnny", derf / "Johnny_1280x720_60.webm", list(range(20, 560, 10)), (380, 760)),
         ("Sara", derf / "KristenAndSara_1280x720_60.webm", list(range(260, 590, 8)), (750, 1280)),
         ("Vidyo1_Right", derf / "vidyo1_720p_60fps.webm", list(range(0, 560, 10)), (650, 1280)),
     ]
 
-    print("[Phase 2] Extracting candidate pools and held-out evaluation queries...")
-    gal_A = FaissFaceGallery()
-    gal_B = FaissFaceGallery()
-    gal_C = FaissFaceGallery()
-
-    assess_ms_all: list[float] = []
-    total_pool_candidates = 0
-    total_warning_candidates = 0
-    total_skipped_redundant = 0
-    total_skipped_low_q = 0
-    per_identity_selection: dict[str, Any] = {}
-
-    enrolled_queries: list[tuple[str, np.ndarray]] = []
+    # Single sequential decode per video path (fast linear pass)
+    needed_by_vid: dict[Path, set[int]] = {}
     for sp in enrolled_specs:
-        pool = extract_pool_candidates(det_500m, embedder, sp["pool_vid"], sp["pool_frames"], x_range=sp["pool_x"])
-        assert len(pool) >= 3, f"Pool too small for {sp['name']}: {len(pool)}"
-        total_pool_candidates += len(pool)
-        for rep, _ in pool:
-            assess_ms_all.append(float(rep.metrics["assess_ms"]))
-            if rep.status == "warning":
-                total_warning_candidates += 1
+        needed_by_vid.setdefault(sp["pool_vid"], set()).update(fi for fi, _ in sp["pool_frames"])
+        needed_by_vid.setdefault(sp["eval_vid"], set()).update(sp["eval_frames"])
+    for _un, upath, uframes, _ux in unenrolled_specs:
+        needed_by_vid.setdefault(upath, set()).update(uframes)
 
-        # A: Single-image (first valid candidate)
-        gal_A.add(sp["name"], pool[0][1])
+    print(f"[Phase 2] Linearly reading frames from {len(needed_by_vid)} source videos...")
+    video_frames_cache: dict[Path, dict[int, np.ndarray]] = {}
+    for vpath, fset in needed_by_vid.items():
+        video_frames_cache[vpath] = read_frames_sequential_720(vpath, sorted(fset))
 
-        # B: Ordinary multi-sample (first 3 valid candidates — typical unguided burst)
-        for idx in range(3):
-            gal_B.add(sp["name"], pool[idx][1])
+    print("[Phase 2] Extracting cached embeddings for BOTH candidate pools + held-out queries...")
+    pools_mixed: dict[str, list[tuple[EnrollmentQualityReport, np.ndarray]]] = {}
+    pools_unmod: dict[str, list[tuple[EnrollmentQualityReport, np.ndarray]]] = {}
+    enrolled_queries: dict[str, list[np.ndarray]] = {}
 
-        # C: Quality & diversity-aware multi-sample (K=3 from exact same candidate pool)
-        t_sel0 = time.perf_counter()
-        sel_indices, sel_stats = select_quality_diverse_samples(pool, k=3)
-        sel_ms = (time.perf_counter() - t_sel0) * 1000.0
-        for idx in sel_indices:
-            gal_C.add(sp["name"], pool[idx][1])
-        total_skipped_redundant += sel_stats["skipped_redundant"]
-        total_skipped_low_q += sel_stats["skipped_low_quality"]
-
-        per_identity_selection[sp["name"]] = {
-            "pool_size": len(pool),
-            "B_indices": [0, 1, 2],
-            "C_indices": sel_indices,
-            "B_mean_quality": round(float(np.mean([pool[i][0].quality_score for i in range(3)])), 3),
-            "C_mean_quality": round(float(np.mean([pool[i][0].quality_score for i in sel_indices])), 3),
-            "select_ms": round(sel_ms, 3),
-            **sel_stats,
-        }
-
-        q_embs = extract_eval_queries(det_500m, embedder, sp["eval_vid"], sp["eval_frames"], x_range=sp["eval_x"])
-        # Also include dimmed evaluation queries (0.35x) on a subset to test cross-condition generalization
-        q_embs_dim = extract_eval_queries(
-            det_500m, embedder, sp["eval_vid"], sp["eval_frames"][::3], x_range=sp["eval_x"], dim_gain=0.35
+    for sp in enrolled_specs:
+        nm = sp["name"]
+        pfm = video_frames_cache[sp["pool_vid"]]
+        pools_mixed[nm] = extract_pool_candidates_from_frames(
+            det_500m, embedder, pfm, sp["pool_frames"], x_range=sp["pool_x"], apply_degradations=True
         )
-        for e in q_embs + q_embs_dim:
-            enrolled_queries.append((sp["name"], e))
+        pools_unmod[nm] = extract_pool_candidates_from_frames(
+            det_500m, embedder, pfm, sp["pool_frames"], x_range=sp["pool_x"], apply_degradations=False
+        )
+        assert len(pools_mixed[nm]) >= 3 and len(pools_unmod[nm]) >= 3
 
-    unenrolled_queries: list[tuple[str, np.ndarray]] = []
+        efm = video_frames_cache[sp["eval_vid"]]
+        q_clean = extract_eval_queries_from_frames(det_500m, embedder, efm, sp["eval_frames"], x_range=sp["eval_x"])
+        q_dim = extract_eval_queries_from_frames(
+            det_500m, embedder, efm, sp["eval_frames"][::3], x_range=sp["eval_x"], dim_gain=0.35
+        )
+        enrolled_queries[nm] = q_clean + q_dim
+
+    unenrolled_queries: dict[str, list[np.ndarray]] = {}
     for uname, upath, uframes, ux in unenrolled_specs:
-        q_embs = extract_eval_queries(det_500m, embedder, upath, uframes, x_range=ux)
-        for e in q_embs:
-            unenrolled_queries.append((uname, e))
+        unenrolled_queries[uname] = extract_eval_queries_from_frames(
+            det_500m, embedder, video_frames_cache[upath], uframes, x_range=ux
+        )
 
     det_500m.close()
 
-    def eval_gallery(gal: FaissFaceGallery, label: str, samples_per_id: int) -> dict[str, Any]:
-        enr_correct = 0
-        enr_wrong = 0
-        enr_unknown = 0
-        for gt_name, emb in enrolled_queries:
-            m = gal.query(emb, threshold=0.45)
-            if m.outcome == "match":
-                if m.label == gt_name:
-                    enr_correct += 1
-                else:
-                    enr_wrong += 1
-            else:
-                enr_unknown += 1
-
-        un_rejected = 0
-        un_false_id = 0
-        for _uname, emb in unenrolled_queries:
-            m = gal.query(emb, threshold=0.45)
-            if m.outcome == "match":
-                un_false_id += 1
-            else:
-                un_rejected += 1
-
-        n_enr = len(enrolled_queries)
-        n_un = len(unenrolled_queries)
-        return {
-            "strategy": label,
-            "samples_per_identity": samples_per_id,
-            "gallery_total_embeddings": gal.size,
-            "enrolled_queries": n_enr,
-            "enrolled_correct": enr_correct,
-            "correct_id_rate": round(enr_correct / max(1, n_enr), 4),
-            "enrolled_unknown": enr_unknown,
-            "enrolled_unknown_rate": round(enr_unknown / max(1, n_enr), 4),
-            "enrolled_wrong_ids": enr_wrong,
-            "unenrolled_queries": n_un,
-            "unenrolled_rejected": un_rejected,
-            "unenrolled_rejection_rate": round(un_rejected / max(1, n_un), 4),
-            "unenrolled_false_ids": un_false_id,
-            "total_false_ids": enr_wrong + un_false_id,
-            "false_id_denominator": n_enr + n_un,
-        }
+    print(f"[Phase 2] Evaluating 5 strategies (A–E, K=3, {args.random_trials} random trials) on BOTH pools...")
+    cond_mixed = evaluate_pool_condition(
+        "mixed_quality_stress",
+        pools_mixed,
+        enrolled_queries,
+        unenrolled_queries,
+        k=3,
+        random_trials=args.random_trials,
+        threshold=0.45,
+    )
+    cond_unmod = evaluate_pool_condition(
+        "unmodified_frames",
+        pools_unmod,
+        enrolled_queries,
+        unenrolled_queries,
+        k=3,
+        random_trials=args.random_trials,
+        threshold=0.45,
+    )
 
     results = {
         "metadata": {
             "match_threshold": 0.45,
+            "gallery_samples_per_identity": 3,
             "enrolled_identities": len(enrolled_specs),
+            "enrolled_names": [sp["name"] for sp in enrolled_specs],
             "unenrolled_identities": len(unenrolled_specs),
-            "total_pool_candidates": total_pool_candidates,
-            "warning_candidates_flagged": total_warning_candidates,
-            "C_skipped_low_quality": total_skipped_low_q,
-            "C_skipped_redundant": total_skipped_redundant,
-            "assess_overhead_median_ms": round(float(np.median(assess_ms_all)), 3) if assess_ms_all else 0.0,
-            "assess_overhead_p95_ms": round(float(np.percentile(assess_ms_all, 95)), 3) if assess_ms_all else 0.0,
+            "unenrolled_names": [u[0] for u in unenrolled_specs],
+            "enrolled_queries_total": sum(len(v) for v in enrolled_queries.values()),
+            "unenrolled_queries_total": sum(len(v) for v in unenrolled_queries.values()),
+            "random_trials": args.random_trials,
+            "identity_audit_note": (
+                "Manual visual + embedding audit confirmed Intel HeadPose_Male and Walker_A are the same actor "
+                "(without vs. with glasses; clean cross-clip ArcFace cosine = 0.6921), accounting for 44/44 of "
+                "the original wrong IDs. Replaced duplicate HeadPose_Male with distinct FourP_Left; all 10 "
+                "identities verified distinct (cross-identity clean cosines < 0.35)."
+            ),
         },
-        "strategies": {
-            "A_single_image": eval_gallery(gal_A, "A_single_image", 1),
-            "B_ordinary_multi_3": eval_gallery(gal_B, "B_ordinary_multi_3", 3),
-            "C_quality_diverse_3": eval_gallery(gal_C, "C_quality_diverse_3", 3),
+        "conditions": {
+            "mixed_quality_stress": cond_mixed,
+            "unmodified_frames": cond_unmod,
         },
-        "per_identity_selection": per_identity_selection,
     }
+
     args.out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(json.dumps(results["metadata"], indent=2))
-    for k, v in results["strategies"].items():
-        print(
-            f"  {k:22s}: correct_id={v['correct_id_rate']*100:5.2f}% ({v['enrolled_correct']}/{v['enrolled_queries']}) "
-            f"enr_unknown={v['enrolled_unknown_rate']*100:5.2f}% "
-            f"false_ids={v['total_false_ids']}/{v['false_id_denominator']} "
-            f"un_rej={v['unenrolled_rejection_rate']*100:5.2f}%"
-        )
-    print(f"Saved Phase 2 enrollment results to {args.out_json}")
+
+    for cname, cres in results["conditions"].items():
+        print(f"\n=== CONDITION: {cname} (pool_cands={cres['pool_summary']['total_candidates']}, warn={cres['pool_summary']['warning_candidates_flagged']}) ===")
+        for skey, sv in cres["strategies"].items():
+            if skey == "B_random_3_100trials":
+                print(
+                    f"  {skey:22s}: micro={sv['correct_id_rate']*100:5.2f}% ± {sv['correct_id_rate_std']*100:4.2f}% "
+                    f"(95% [{sv['correct_id_rate_ci95'][0]*100:5.2f}%, {sv['correct_id_rate_ci95'][1]*100:5.2f}%]) "
+                    f"macro={sv['macro_avg_accuracy']*100:5.2f}% "
+                    f"wrong={sv['enrolled_wrong_name_mean']:4.2f} unk={sv['enrolled_unknown_mean']:5.1f} "
+                    f"un_fa={sv['unenrolled_false_accepts_mean']:4.2f} un_rej={sv['unenrolled_rejection_rate']*100:5.2f}%"
+                )
+            else:
+                print(
+                    f"  {skey:22s}: micro={sv['correct_id_rate']*100:5.2f}% ({sv['enrolled_correct']}/{sv['enrolled_queries']}) "
+                    f"macro={sv['macro_avg_accuracy']*100:5.2f}% "
+                    f"wrong={sv['enrolled_wrong_name']:2d} unk={sv['enrolled_unknown']:3d} "
+                    f"un_fa={sv['unenrolled_false_accepts']:2d} un_rej={sv['unenrolled_rejection_rate']*100:5.2f}%"
+                )
+    print(f"\nSaved strengthened Phase 2 enrollment results to {args.out_json}")
 
 
 if __name__ == "__main__":

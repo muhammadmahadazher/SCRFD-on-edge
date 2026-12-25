@@ -361,3 +361,127 @@ def test_enroll_preview_returns_quality_and_preserves_existing_gallery(tmp_path:
         )
         assert p3.status_code == 200
         assert p3.json()["quality"]["is_redundant"] is True
+
+
+def test_smart_enrollment_select_best_endpoint_and_discard_unselected(tmp_path: Path) -> None:
+    """Smart Enrollment uses select_quality_diverse_samples, saves only confirmed picks, and discards rejected tokens."""
+    from scrfd_edge.enrollment_quality import select_and_explain_samples
+
+    # Verify select_and_explain_samples matches select_quality_diverse_samples indices identically
+    good_crop = _make_textured_face_crop(brightness=140, blur_ksize=0)
+    blur_crop = _make_textured_face_crop(brightness=140, blur_ksize=15)
+    det = _det(100, 100, 240, 260, score=0.90)
+    e1 = np.zeros(EMBED_DIM, dtype=np.float32); e1[0] = 1.0
+    e2 = np.zeros(EMBED_DIM, dtype=np.float32); e2[1] = 1.0
+    e3 = np.zeros(EMBED_DIM, dtype=np.float32); e3[2] = 1.0
+    r_good = assess_enrollment_sample(good_crop, det, good_crop, e1)
+    r_blur = assess_enrollment_sample(blur_crop, det, blur_crop, e1)
+    cands = [(r_blur, e1), (r_good, e1), (r_good, e1), (r_good, e2), (r_good, e3)]
+    sel_direct, _ = select_quality_diverse_samples(cands, k=3)
+    sel_wrapped, decs, _ = select_and_explain_samples(cands, k=3)
+    assert sel_wrapped == sel_direct
+    assert len(decs) == 5
+    assert sum(1 for d in decs if d["selected"]) == 3
+    assert all(isinstance(d["reason"], str) and d["reason"] for d in decs)
+
+    app = _build_test_app(tmp_path)
+    # Stage 5 candidate images (distinct & duplicate colors for SyntheticEmbedder)
+    imgs = [_make_colored_jpeg(v) for v in (40, 40, 65, 90, 120)]
+
+    with TestClient(app) as client:
+        csrf = _login(client, "admin", "AdminPass123!")
+        h = {"X-CSRF-Token": csrf}
+
+        tokens: list[str] = []
+        for idx, raw in enumerate(imgs):
+            resp = client.post(
+                "/api/enroll/preview",
+                files={"file": (f"cand_{idx}.png", raw, "image/png")},
+                data={"staged_tokens": tokens},
+                headers=h,
+            )
+            assert resp.status_code == 200
+            tokens.append(resp.json()["sample_token"])
+
+        sel_resp = client.post(
+            "/api/enroll/select-best",
+            json={"sample_tokens": tokens, "k": 3},
+            headers=h,
+        )
+        assert sel_resp.status_code == 200
+        body = sel_resp.json()
+        assert body["k"] == 3
+        assert body["candidate_count"] == 5
+        assert len(body["selected_tokens"]) == 3
+        assert len(body["unselected_tokens"]) == 2
+        assert len(body["decisions"]) == 5
+        assert all(d["reason"] for d in body["decisions"])
+
+        # Save ONLY confirmed selected tokens and discard unselected tokens
+        pid = client.post("/api/people", json={"name": "SmartAlice"}, headers=h).json()["person"]["id"]
+        save = client.post(
+            f"/api/people/{pid}/samples",
+            data={
+                "sample_tokens": body["selected_tokens"],
+                "discard_tokens": body["unselected_tokens"],
+            },
+            headers=h,
+        )
+        assert save.status_code == 201
+        assert len(save.json()["added_samples"]) == 3
+        assert save.json()["gallery_embeddings"] == 3
+
+        # Confirm only 3 sample JPEGs were persisted on disk (rejected candidates never written!)
+        person_dir = tmp_path / "data" / "enrollment" / f"person_{pid}"
+        assert len(list(person_dir.glob("*.jpg"))) == 3
+
+        # Discarded tokens must no longer be usable
+        reuse = client.post(
+            "/api/enroll/select-best",
+            json={"sample_tokens": body["unselected_tokens"], "k": 1},
+            headers=h,
+        )
+        assert reuse.status_code == 400
+
+
+def test_smart_enrollment_enforces_session_ownership_and_role(tmp_path: Path) -> None:
+    """Staged tokens are strictly scoped to the owning admin session; operators and other admins cannot hijack them."""
+    app = _build_test_app(tmp_path)
+    img = _make_colored_jpeg(55)
+
+    with TestClient(app) as client:
+        csrf_admin1 = _login(client, "admin", "AdminPass123!")
+        h1 = {"X-CSRF-Token": csrf_admin1}
+        # Create second admin and an operator
+        r_a2 = client.post(
+            "/api/users",
+            json={"username": "admin2", "password": "Admin2Pass123!", "role": "admin"},
+            headers=h1,
+        )
+        assert r_a2.status_code == 201
+        r_op = client.post(
+            "/api/users",
+            json={"username": "op_smart", "password": "OperatorPass123!", "role": "operator"},
+            headers=h1,
+        )
+        assert r_op.status_code == 201
+
+        tok = client.post("/api/enroll/preview", files={"file": ("a.png", img, "image/png")}, headers=h1).json()["sample_token"]
+
+        # Log in as admin2 -> must NOT be able to access admin1's staged token
+        csrf_admin2 = _login(client, "admin2", "Admin2Pass123!")
+        cross = client.post(
+            "/api/enroll/select-best",
+            json={"sample_tokens": [tok], "k": 1},
+            headers={"X-CSRF-Token": csrf_admin2},
+        )
+        assert cross.status_code == 400
+
+        # Log in as operator -> must receive 403 Forbidden
+        csrf_op = _login(client, "op_smart", "OperatorPass123!")
+        forbid = client.post(
+            "/api/enroll/select-best",
+            json={"sample_tokens": [tok], "k": 1},
+            headers={"X-CSRF-Token": csrf_op},
+        )
+        assert forbid.status_code == 403

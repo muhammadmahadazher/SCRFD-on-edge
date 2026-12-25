@@ -88,7 +88,7 @@ def build_recall_vs_fps_svg(p1: dict[str, Any]) -> str:
 
     parts = [
         f'  <text x="{ml}" y="30" class="title">Detection Recall vs. On-Board Processing Speed (Orange Pi 5 Pro CPU)</text>',
-        f'  <text x="{ml}" y="50" class="subtitle">Held-out split ({p1["metadata"]["eval_frames"]} frames, 9 clips, 6T det / 4T emb FP32) · Upper-right is better</text>',
+        f'  <text x="{ml}" y="50" class="subtitle">Offline policy eval ({p1["metadata"]["eval_frames"]} frames, SCRFD-10G reference pseudo-labels) · Speed from separate 200-frame Pi timing</text>',
         f'  <rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="{PLOT_BG}" stroke="{GRID}" stroke-width="1"/>',
     ]
 
@@ -167,7 +167,7 @@ def build_accuracy_vs_budget_svg(p1: dict[str, Any]) -> str:
 
     parts = [
         f'  <text x="{ml}" y="30" class="title">Detection Recall &amp; Correct ID Rate vs. Executed 2.5G Retry Budget</text>',
-        f'  <text x="{ml}" y="50" class="subtitle">Thresholds frozen per budget on tuning split; evaluated on identity-disjoint held-out split</text>',
+        f'  <text x="{ml}" y="50" class="subtitle">Frozen tuning thresholds evaluated offline on 1,250 held-out frames (SCRFD-10G/ArcFace reference pseudo-labels)</text>',
         f'  <rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="{PLOT_BG}" stroke="{GRID}" stroke-width="1"/>',
     ]
 
@@ -256,7 +256,7 @@ def build_category_breakdown_svg(p1: dict[str, Any]) -> str:
 
     parts = [
         f'  <text x="{ml}" y="30" class="title">Detection Recall by Difficulty Category (Held-Out Evaluation Split)</text>',
-        f'  <text x="{ml}" y="50" class="subtitle">IoU ≥ 0.50 recall across 6 non-empty categories (y-axis zoomed 80%–100%) · Empty scenes verified at 0.000 FPPI</text>',
+        f'  <text x="{ml}" y="50" class="subtitle">IoU ≥ 0.50 recall vs. SCRFD-10G reference pseudo-labels (y-axis 80%–100%) · Empty scenes verified at 0.000 FPPI</text>',
         f'  <rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="{PLOT_BG}" stroke="{GRID}" stroke-width="1"/>',
     ]
 
@@ -295,64 +295,95 @@ def build_category_breakdown_svg(p1: dict[str, Any]) -> str:
 
 
 def build_enrollment_ablation_svg(p2: dict[str, Any]) -> str:
-    """Chart 4: Phase 2 Enrollment Ablation (A: Single vs B: Ordinary K=3 vs C: Quality+Diverse K=3)."""
-    w, h = 820, 480
-    ml, mr, mt, mb = 84, 36, 108, 72
+    """Chart 4: Strengthened 5-Baseline Enrollment Ablation (A–E, K=3) on Mixed-Quality & Unmodified Pools."""
+    w, h = 980, 520
+    ml, mr, mt, mb = 74, 28, 108, 92
     pw, ph = w - ml - mr, h - mt - mb
 
-    st = p2["strategies"]
-    groups = [
-        ("A_single_image", "A: Single Image (K=1)"),
-        ("B_ordinary_multi_3", "B: Ordinary Multi (K=3)"),
-        ("C_quality_diverse_3", "C: Quality + Diverse (K=3)"),
+    meta = p2["metadata"]
+    conds = p2["conditions"]
+    mixed = conds["mixed_quality_stress"]["strategies"]
+    unmod = conds["unmodified_frames"]["strategies"]
+    med_ms = conds["mixed_quality_stress"]["pool_summary"]["assess_overhead_median_ms"]
+
+    strategies = [
+        ("A_first_3", "A: First 3\n(Unguided)"),
+        ("B_random_3_100trials", "B: Random 3\n(100 trials)"),
+        ("C_evenly_spaced_3", "C: Evenly\nSpaced 3"),
+        ("D_quality_only_3", "D: Quality\nOnly 3"),
+        ("E_quality_diverse_3", "E: Quality +\nDiversity 3"),
     ]
-    metrics = [
-        ("correct_id_rate", "Correct ID Rate (%)", C_BLUE),
-        ("unenrolled_rejection_rate", "Unenrolled Rejection (%)", C_EMERALD),
-        ("enrolled_unknown_rate", "Enrolled Unknown Rate (%)", C_AMBER),
+
+    # Plot 4 clean grouped bars per strategy:
+    # Mixed Micro, Unmodified Micro, Mixed Macro, Unmodified Macro
+    series = [
+        ("mixed_micro", "Mixed Pool · Micro ID%", mixed, "correct_id_rate", C_BLUE),
+        ("unmod_micro", "Unmodified · Micro ID%", unmod, "correct_id_rate", "#60A5FA"),
+        ("mixed_macro", "Mixed Pool · Macro ID%", mixed, "macro_avg_accuracy", C_EMERALD),
+        ("unmod_macro", "Unmodified · Macro ID%", unmod, "macro_avg_accuracy", "#34D399"),
     ]
+
+    ymin, ymax = 55.0, 95.0
 
     def sy(v: float) -> float:
-        return mt + ph - (v / 100.0) * ph
+        vc = max(ymin, min(ymax, v))
+        return mt + ph - ((vc - ymin) / (ymax - ymin)) * ph
 
-    meta = p2["metadata"]
     parts = [
-        f'  <text x="{ml}" y="30" class="title">Quality- &amp; Diversity-Aware Enrollment Ablation (Fixed Cosine ≥ 0.45)</text>',
-        f'  <text x="{ml}" y="50" class="subtitle">{meta["enrolled_identities"]} enrolled + {meta["unenrolled_identities"]} unenrolled identities · Identical candidate pools · Overhead {meta["assess_overhead_median_ms"]:.2f} ms/sample</text>',
+        f'  <text x="{ml}" y="28" class="title">Multi-Sample Enrollment Ablation Across 5 Strategies (K = 3, Fixed Cosine ≥ 0.45)</text>',
+        f'  <text x="{ml}" y="48" class="subtitle">{meta["enrolled_identities"]} verified distinct enrolled + {meta["unenrolled_identities"]} unenrolled IDs ({meta["enrolled_queries_total"]} + {meta["unenrolled_queries_total"]} queries) · 0 wrong IDs &amp; 100% unenrolled rejection across all modes · {med_ms:.2f} ms/sample</text>',
         f'  <rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="{PLOT_BG}" stroke="{GRID}" stroke-width="1"/>',
     ]
 
+    # Horizontal legend
     lx = ml
-    for _, mlbl, col in metrics:
-        parts.append(f'  <rect x="{lx}" y="60" width="12" height="12" rx="2" fill="{col}"/>')
-        parts.append(f'  <text x="{lx+18}" y="70" class="legend">{escape(mlbl)}</text>')
-        lx += 220
+    for _sk, slbl, _src, _fld, col in series:
+        parts.append(f'  <rect x="{lx}" y="66" width="12" height="12" rx="2" fill="{col}"/>')
+        parts.append(f'  <text x="{lx+18}" y="76" class="legend">{escape(slbl)}</text>')
+        lx += 216
+    parts.append(f'  <text x="{ml}" y="94" class="tick">Error bars on B show empirical 95% interval across {meta["random_trials"]} deterministic seeded random trials (y-axis zoomed 55%–95%).</text>')
 
-    for yv in [0, 20, 40, 60, 80, 100]:
+    for yv in [55, 60, 65, 70, 75, 80, 85, 90, 95]:
         yy = sy(float(yv))
         parts.append(f'  <line x1="{ml}" y1="{yy:.1f}" x2="{ml+pw}" y2="{yy:.1f}" stroke="{GRID}" stroke-width="1"/>')
         parts.append(f'  <text x="{ml-10}" y="{yy+4:.1f}" text-anchor="end" class="tick">{yv}%</text>')
 
-    group_w = pw / len(groups)
-    bar_w = 46.0
-    for gi, (gkey, glbl) in enumerate(groups):
-        gx = ml + gi * group_w + (group_w - bar_w * len(metrics)) / 2.0
-        for mi, (mkey, _mlbl, col) in enumerate(metrics):
-            val = float(st[gkey][mkey]) * 100.0
-            bx = gx + mi * bar_w
+    group_w = pw / len(strategies)
+    bar_w = 32.0
+    for gi, (skey, slbl) in enumerate(strategies):
+        gx = ml + gi * group_w + (group_w - bar_w * len(series)) / 2.0
+        for si, (_sk, _sl, src_dict, fld, col) in enumerate(series):
+            sv = src_dict[skey]
+            val = float(sv[fld]) * 100.0
+            bx = gx + si * bar_w
             by = sy(val)
             bh = mt + ph - by
-            parts.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w-6:.1f}" height="{max(1.0, bh):.1f}" rx="3" fill="{col}"/>')
-            parts.append(f'  <text x="{bx + (bar_w-6)/2:.1f}" y="{by - 6:.1f}" text-anchor="middle" class="anno">{val:.1f}%</text>')
+            parts.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w-4:.1f}" height="{max(1.0, bh):.1f}" rx="2.5" fill="{col}"/>')
+            # Value label above bar (for non-random or clean spacing)
+            if skey != "B_random_3_100trials":
+                parts.append(f'  <text x="{bx + (bar_w-4)/2:.1f}" y="{by - 5:.1f}" text-anchor="middle" style="font-size:10px;font-weight:600;fill:{INK};">{val:.1f}</text>')
+            else:
+                ci_key = f"{fld}_ci95"
+                if ci_key in sv:
+                    lo, hi = float(sv[ci_key][0]) * 100.0, float(sv[ci_key][1]) * 100.0
+                    cx_bar = bx + (bar_w - 4) / 2.0
+                    y_lo, y_hi = sy(lo), sy(hi)
+                    parts.append(f'  <line x1="{cx_bar:.1f}" y1="{y_hi:.1f}" x2="{cx_bar:.1f}" y2="{y_lo:.1f}" stroke="{INK}" stroke-width="1.6"/>')
+                    parts.append(f'  <line x1="{cx_bar-4:.1f}" y1="{y_hi:.1f}" x2="{cx_bar+4:.1f}" y2="{y_hi:.1f}" stroke="{INK}" stroke-width="1.6"/>')
+                    parts.append(f'  <line x1="{cx_bar-4:.1f}" y1="{y_lo:.1f}" x2="{cx_bar+4:.1f}" y2="{y_lo:.1f}" stroke="{INK}" stroke-width="1.6"/>')
+                    parts.append(f'  <text x="{cx_bar:.1f}" y="{y_hi - 5:.1f}" text-anchor="middle" style="font-size:9.5px;font-weight:600;fill:{INK};">{val:.1f}</text>')
+
         cx = ml + (gi + 0.5) * group_w
-        parts.append(f'  <text x="{cx:.1f}" y="{mt+ph+24}" text-anchor="middle" class="axis-label">{escape(glbl)}</text>')
-        f_cnt = st[gkey]["total_false_ids"]
-        f_den = st[gkey]["false_id_denominator"]
-        parts.append(f'  <text x="{cx:.1f}" y="{mt+ph+42}" text-anchor="middle" class="tick">False IDs: {f_cnt} / {f_den}</text>')
+        lines = slbl.split("\n")
+        for li, line in enumerate(lines):
+            parts.append(f'  <text x="{cx:.1f}" y="{mt+ph+22 + li*16}" text-anchor="middle" class="axis-label">{escape(line)}</text>')
+        m_rate = float(mixed[skey]["correct_id_rate"]) * 100.0
+        u_rate = float(unmod[skey]["correct_id_rate"]) * 100.0
+        parts.append(f'  <text x="{cx:.1f}" y="{mt+ph+58}" text-anchor="middle" class="tick">Micro {m_rate:.1f}% / {u_rate:.1f}%</text>')
 
     parts.append(f'  <line x1="{ml}" y1="{mt+ph}" x2="{ml+pw}" y2="{mt+ph}" stroke="{AXIS}" stroke-width="1.5"/>')
     parts.append(f'  <line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt+ph}" stroke="{AXIS}" stroke-width="1.5"/>')
-    parts.append(f'  <text x="24" y="{mt + ph/2:.1f}" text-anchor="middle" transform="rotate(-90 24 {mt + ph/2:.1f})" class="axis-label">Rate (%)</text>')
+    parts.append(f'  <text x="22" y="{mt + ph/2:.1f}" text-anchor="middle" transform="rotate(-90 22 {mt + ph/2:.1f})" class="axis-label">Held-Out Identification Rate (%)</text>')
 
     return _svg_wrap(w, h, "\n".join(parts))
 
@@ -403,7 +434,7 @@ def main() -> None:
     ]
     if args.phase2_json.is_file():
         p2 = json.loads(args.phase2_json.read_text(encoding="utf-8"))
-        charts.append(("chart_enrollment_ablation", build_enrollment_ablation_svg(p2), 820, 480))
+        charts.append(("chart_enrollment_ablation", build_enrollment_ablation_svg(p2), 980, 520))
 
     for stem, svg_text, w, h in charts:
         svg_path = tmp_svg_dir / f"{stem}.svg"

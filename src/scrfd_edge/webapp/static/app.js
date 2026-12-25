@@ -713,6 +713,10 @@ function openRegisterWizard(existingPerson = null, opts = {}) {
   stopRegWebcam();
   state.reg = {
     mode: existingPerson ? "existing" : "new",
+    workflow: "manual", // "manual" | "smart"
+    smartApplied: false,
+    smartBusy: false,
+    smartSummary: "",
     personId: existingPerson ? existingPerson.id : null,
     name: existingPerson ? existingPerson.name : "",
     notes: existingPerson ? existingPerson.notes || "" : "",
@@ -743,7 +747,109 @@ function openRegisterWizard(existingPerson = null, opts = {}) {
     showRegStep(1);
   }
   renderRegSamples();
+  updateRegWorkflowUI();
   openModal("register-modal");
+}
+
+function setRegWorkflow(workflow) {
+  state.reg.workflow = workflow === "smart" ? "smart" : "manual";
+  state.reg.smartApplied = false;
+  state.reg.smartSummary = "";
+  state.reg.samples.forEach((s) => {
+    if (s.status === "valid") {
+      s.selected = true;
+      s.smartRank = null;
+      s.smartReason = null;
+      s.manualOverride = false;
+    }
+  });
+  updateRegWorkflowUI();
+  renderRegSamples();
+}
+
+function updateRegWorkflowUI() {
+  const isSmart = state.reg.workflow === "smart";
+  const btnManual = document.getElementById("reg-mode-manual");
+  const btnSmart = document.getElementById("reg-mode-smart");
+  const hint = document.getElementById("reg-mode-hint");
+  const smartPanel = document.getElementById("reg-smart-panel");
+  if (btnManual) {
+    btnManual.classList.toggle("active", !isSmart);
+    btnManual.setAttribute("aria-selected", String(!isSmart));
+  }
+  if (btnSmart) {
+    btnSmart.classList.toggle("active", isSmart);
+    btnSmart.setAttribute("aria-selected", String(isSmart));
+  }
+  if (hint) {
+    hint.textContent = isSmart
+      ? "Collect 5–10 candidates and automatically pick the best 3."
+      : "Save every valid face photo you add.";
+  }
+  if (smartPanel) {
+    smartPanel.classList.toggle("hidden", !isSmart);
+  }
+}
+
+function invalidateSmartSelectionIfNeeded() {
+  if (state.reg.workflow === "smart" && state.reg.smartApplied) {
+    state.reg.smartApplied = false;
+    state.reg.smartSummary = "Candidates changed — click Select Best 3 to refresh recommendations.";
+    state.reg.samples.forEach((s) => {
+      if (s.status === "valid") {
+        s.selected = true;
+        s.smartRank = null;
+        s.smartReason = null;
+        s.manualOverride = false;
+      }
+    });
+  }
+}
+
+async function runSmartSelectBest() {
+  const valid = state.reg.samples.filter((s) => s.status === "valid" && s.token);
+  if (valid.length < 2 || state.reg.smartBusy) return;
+  const errEl = document.getElementById("reg-step2-error");
+  setBanner(errEl, "");
+  state.reg.smartBusy = true;
+  renderRegSamples();
+  try {
+    const res = await api("/api/enroll/select-best", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sample_tokens: valid.map((s) => s.token),
+        k: 3,
+        person_id: state.reg.personId,
+      }),
+    });
+    const byTok = new Map((res.decisions || []).map((d) => [d.sample_token, d]));
+    valid.forEach((s) => {
+      const dec = byTok.get(s.token);
+      if (dec) {
+        s.selected = Boolean(dec.selected);
+        s.smartRank = dec.rank || null;
+        s.smartReason = dec.reason || "";
+        s.manualOverride = false;
+      }
+    });
+    state.reg.smartApplied = true;
+    const selCount = (res.selected_tokens || []).length;
+    const exclCount = (res.unselected_tokens || []).length;
+    const red = res.stats && res.stats.skipped_redundant ? res.stats.skipped_redundant : 0;
+    const lowq = res.stats && res.stats.skipped_low_quality ? res.stats.skipped_low_quality : 0;
+    const notes = [];
+    if (red) notes.push(`${red} near-duplicate`);
+    if (lowq) notes.push(`${lowq} lower-quality`);
+    state.reg.smartSummary = `Selected best ${selCount} of ${valid.length} candidates` +
+      (exclCount ? ` (${notes.length ? notes.join(", ") : `${exclCount} excluded`})` : "") +
+      ". Review or toggle any card before saving.";
+  } catch (err) {
+    setBanner(errEl, err.message || "Smart selection failed.", "danger");
+  } finally {
+    state.reg.smartBusy = false;
+    renderRegSamples();
+  }
 }
 
 function showRegStep(stepNum) {
@@ -902,6 +1008,11 @@ async function previewAndStageFile(file, customLabel) {
       entry.detScore = res.det_score;
       entry.sizePx = res.face_size_px;
       entry.quality = res.quality || null;
+      entry.selected = true;
+      entry.smartRank = null;
+      entry.smartReason = null;
+      entry.manualOverride = false;
+      invalidateSmartSelectionIfNeeded();
     }
   } catch (err) {
     entry.status = "rejected";
@@ -942,6 +1053,11 @@ async function previewLiveCameraSample() {
       entry.detScore = res.det_score;
       entry.sizePx = res.face_size_px;
       entry.quality = res.quality || null;
+      entry.selected = true;
+      entry.smartRank = null;
+      entry.smartReason = null;
+      entry.manualOverride = false;
+      invalidateSmartSelectionIfNeeded();
     }
   } catch (err) {
     entry.status = "rejected";
@@ -997,44 +1113,80 @@ function snapRegWebcam() {
 function renderRegSamples() {
   const list = document.getElementById("reg-samples-list");
   const valid = state.reg.samples.filter((s) => s.status === "valid");
+  const selectedValid = valid.filter((s) => s.selected !== false);
   const rejected = state.reg.samples.filter((s) => s.status === "rejected");
   const checking = state.reg.samples.filter((s) => s.status === "checking");
+  const isSmart = state.reg.workflow === "smart";
 
-  const target = 3;
+  const target = isSmart ? 6 : 3;
   const pct = Math.min(100, Math.round((valid.length / target) * 100));
   document.getElementById("reg-progress-fill").style.width = `${pct}%`;
-  document.getElementById("reg-progress-text").textContent =
-    `${valid.length} of ${target} recommended samples ready`;
+  document.getElementById("reg-progress-text").textContent = isSmart
+    ? `${valid.length} candidate${valid.length === 1 ? "" : "s"} collected (5–10 recommended for Smart Enrollment)`
+    : `${valid.length} of ${target} recommended samples ready`;
   const pill = document.getElementById("reg-progress-pill");
   if (checking.length > 0) {
     pill.className = "pill pill-checking";
     pill.textContent = `Checking ${checking.length}…`;
+  } else if (isSmart && state.reg.smartApplied) {
+    pill.className = "pill pill-match";
+    pill.textContent = `${selectedValid.length} selected for gallery`;
   } else if (valid.length >= 1) {
     pill.className = "pill pill-match";
-    pill.textContent = valid.length >= target ? "Great coverage · Ready" : "Ready to save";
+    pill.textContent = isSmart
+      ? (valid.length >= 5 ? "Ready for Select Best 3" : "Add more angles or select now")
+      : (valid.length >= target ? "Great coverage · Ready" : "Ready to save");
   } else {
     pill.className = "pill pill-subtle";
     pill.textContent = "Add at least 1 valid sample";
   }
 
+  const smartBtn = document.getElementById("reg-smart-select-btn");
+  const smartSummary = document.getElementById("reg-smart-summary");
+  if (smartBtn) {
+    smartBtn.disabled = state.reg.smartBusy || checking.length > 0 || valid.length < 2;
+    smartBtn.textContent = state.reg.smartBusy ? "Selecting…" : "Select Best 3";
+  }
+  if (smartSummary) {
+    smartSummary.textContent =
+      state.reg.smartSummary ||
+      (valid.length < 2
+        ? "Collect 5–10 candidate photos from varied angles, then click Select Best 3."
+        : `${valid.length} valid candidates staged — click Select Best 3 to pick the highest-utility trio.`);
+  }
+
   document.getElementById("reg-checked-summary").textContent =
     state.reg.samples.length
-      ? `${valid.length} valid · ${rejected.length} rejected`
+      ? isSmart && state.reg.smartApplied
+        ? `${selectedValid.length} selected · ${valid.length - selectedValid.length} excluded · ${rejected.length} rejected`
+        : `${valid.length} valid · ${rejected.length} rejected`
       : "";
 
+  const saveCount = isSmart ? selectedValid.length : valid.length;
   const saveBtn = document.getElementById("reg-save-btn");
-  saveBtn.disabled = valid.length === 0 || checking.length > 0;
+  saveBtn.disabled = saveCount === 0 || checking.length > 0 || state.reg.smartBusy;
   saveBtn.textContent =
     state.reg.mode === "existing"
-      ? `Save ${valid.length || ""} Sample${valid.length === 1 ? "" : "s"}`
-      : `Register & Activate (${valid.length})`;
+      ? `Save ${saveCount || ""} Sample${saveCount === 1 ? "" : "s"}`
+      : `Register & Activate (${saveCount})`;
 
   if (!state.reg.samples.length) {
     list.innerHTML = `<p class="empty-inline">Upload photos or capture a frame to preview detected faces here.</p>`;
     return;
   }
 
-  list.innerHTML = state.reg.samples.map((s) => {
+  const orderedSamples = (isSmart && state.reg.smartApplied)
+    ? [...state.reg.samples].sort((a, b) => {
+        const sa = a.status === "valid" && a.selected !== false ? 0 : 1;
+        const sb = b.status === "valid" && b.selected !== false ? 0 : 1;
+        if (sa !== sb) return sa - sb;
+        const ra = a.smartRank || 99;
+        const rb = b.smartRank || 99;
+        return ra - rb;
+      })
+    : state.reg.samples;
+
+  list.innerHTML = orderedSamples.map((s) => {
     if (s.status === "checking") {
       return `
         <div class="sample-item">
@@ -1052,19 +1204,42 @@ function renderRegSamples() {
       const isWarn = q && q.status === "warning";
       const badgeClass = isWarn ? "pill-warn" : "pill-match";
       const badgeLabel = q && q.headline ? q.headline : "Good sample";
-      const extraTips = q && isWarn && Array.isArray(q.feedback) && q.feedback.length > 1
+      const qPct = q && typeof q.quality_score === "number" ? ` · Q ${Math.round(q.quality_score * 100)}%` : "";
+      const isSelected = s.selected !== false;
+      const showSmartState = isSmart && state.reg.smartApplied;
+      const smartClass = showSmartState
+        ? (isSelected ? "sample-item-selected" : "sample-item-unselected")
+        : (isWarn ? "sample-item-warn" : "");
+      const smartHeadHtml = showSmartState
+        ? `
+          <div class="sample-smart-head">
+            <span class="pill ${isSelected ? "pill-match" : "pill-subtle"}">
+              ${isSelected ? (s.smartRank && !s.manualOverride ? `Selected #${s.smartRank}` : "Selected (Manual)") : "Excluded"}
+            </span>
+            <button type="button" class="btn-link" data-toggle-select="${escapeHtml(s.id)}">
+              ${isSelected ? "Exclude" : "Include"}
+            </button>
+          </div>
+        `
+        : "";
+      const smartReasonHtml = showSmartState && s.smartReason
+        ? `<div class="sample-smart-reason">${escapeHtml(s.smartReason)}</div>`
+        : "";
+      const extraTips = !showSmartState && q && isWarn && Array.isArray(q.feedback) && q.feedback.length > 1
         ? `<div class="muted small-copy">${escapeHtml(q.feedback.join(" · "))}</div>`
         : "";
       return `
-        <div class="sample-item sample-item-valid ${isWarn ? "sample-item-warn" : ""}" data-sample-status="valid">
+        <div class="sample-item sample-item-valid ${smartClass}" data-sample-status="valid" data-sample-selected="${isSelected ? "true" : "false"}">
+          ${smartHeadHtml}
           <div class="sample-crop-row">
             <img class="sample-crop-img" src="${s.crop}" alt="Detected face preview" />
             <div class="person-meta">
               <span class="pill ${badgeClass}">${escapeHtml(badgeLabel)}</span>
-              <span class="muted small-copy mono">det ${Number(s.detScore || 0).toFixed(2)}${dims ? ` · ${dims}` : ""}</span>
+              <span class="muted small-copy mono">det ${Number(s.detScore || 0).toFixed(2)}${dims ? ` · ${dims}` : ""}${qPct}</span>
               ${extraTips}
             </div>
           </div>
+          ${smartReasonHtml}
           <div class="panel-head">
             <span class="muted small-copy">${escapeHtml(s.label)}</span>
             <button type="button" class="btn-link" data-remove-staged="${escapeHtml(s.id)}">Remove</button>
@@ -1086,8 +1261,12 @@ function renderRegSamples() {
 }
 
 async function saveRegistration() {
-  const valid = state.reg.samples.filter((s) => s.status === "valid" && s.token);
-  if (!valid.length) return;
+  const allValid = state.reg.samples.filter((s) => s.status === "valid" && s.token);
+  const toSave = state.reg.workflow === "smart"
+    ? allValid.filter((s) => s.selected !== false)
+    : allValid;
+  const toDiscard = allValid.filter((s) => !toSave.includes(s));
+  if (!toSave.length) return;
   const saveBtn = document.getElementById("reg-save-btn");
   const errEl = document.getElementById("reg-step2-error");
   setBanner(errEl, "");
@@ -1108,14 +1287,15 @@ async function saveRegistration() {
     }
 
     const fd = new FormData();
-    valid.forEach((s) => fd.append("sample_tokens", s.token));
+    toSave.forEach((s) => fd.append("sample_tokens", s.token));
+    toDiscard.forEach((s) => fd.append("discard_tokens", s.token));
     await api(`/api/people/${targetPersonId}/samples`, { method: "POST", body: fd });
 
     closeModal("register-modal");
     showToast(
       state.reg.mode === "new"
-        ? `Registered ${state.reg.name} (${valid.length} sample${valid.length === 1 ? "" : "s"}) — live gallery updated`
-        : `Added ${valid.length} sample${valid.length === 1 ? "" : "s"} to ${state.reg.name} — live gallery updated`,
+        ? `Registered ${state.reg.name} (${toSave.length} sample${toSave.length === 1 ? "" : "s"}) — live gallery updated`
+        : `Added ${toSave.length} sample${toSave.length === 1 ? "" : "s"} to ${state.reg.name} — live gallery updated`,
       "ok"
     );
     await Promise.all([refreshPeople(), pollStatus()]);
@@ -1570,8 +1750,13 @@ function wireEvents() {
       detScore: c.det_score,
       sizePx: c.face_size_px,
       quality: c.quality || null,
+      selected: true,
+      smartRank: null,
+      smartReason: null,
+      manualOverride: false,
       reason: null,
     });
+    invalidateSmartSelectionIfNeeded();
     clearFacePicker();
     renderRegSamples();
   });
@@ -1715,11 +1900,27 @@ function wireEvents() {
     document.getElementById("reg-file-input").value = "";
   });
 
+  document.getElementById("reg-mode-manual").addEventListener("click", () => setRegWorkflow("manual"));
+  document.getElementById("reg-mode-smart").addEventListener("click", () => setRegWorkflow("smart"));
+  document.getElementById("reg-smart-select-btn").addEventListener("click", runSmartSelectBest);
+
   document.getElementById("reg-samples-list").addEventListener("click", (e) => {
+    const tog = e.target.closest("[data-toggle-select]");
+    if (tog) {
+      const sid = tog.dataset.toggleSelect;
+      const item = state.reg.samples.find((s) => s.id === sid);
+      if (item && item.status === "valid") {
+        item.selected = item.selected === false;
+        item.manualOverride = true;
+        renderRegSamples();
+      }
+      return;
+    }
     const rm = e.target.closest("[data-remove-staged]");
     if (!rm) return;
     const sid = rm.dataset.removeStaged;
     state.reg.samples = state.reg.samples.filter((s) => s.id !== sid);
+    invalidateSmartSelectionIfNeeded();
     renderRegSamples();
   });
 

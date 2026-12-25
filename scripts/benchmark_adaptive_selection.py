@@ -11,8 +11,13 @@ Evaluates five strategies on strictly identity-disjoint Tuning and Held-Out Eval
 Methodology:
 - Thresholds for C and D are calibrated EXCLUSIVELY on the Tuning Split, then FROZEN.
 - Held-Out Evaluation Split is strictly identity-disjoint from Tuning, with separate enrollment crops.
-- Reference GT boxes on video clips are produced by high-capacity SCRFD-10G (640x640) on clean
-  uncorrupted source frames (0 GT boxes verified on empty control clips). GT is used ONLY for scoring.
+- Reference boxes on video clips are model-generated reference pseudo-labels produced by
+  high-capacity SCRFD-10G (640x640) on clean uncorrupted source frames (0 boxes verified on
+  empty control clips), with clean-frame ArcFace/FAISS identity pseudo-labels. These are NOT
+  independently human-annotated ground truth (distinct from WIDER FACE and COFW benchmarks) and
+  are used strictly for offline scoring—never for runtime decisions.
+- Missed detections are reported separately from detected-and-rejected Unknown faces so missed
+  detections are never counted as successful recognition rejections.
 - Causal detector outputs are cached for exact policy sweeps, and REAL Orange Pi inference latency
   (median, p95, end-to-end FPS, peak SoC temperature) is measured separately without caching.
 """
@@ -532,10 +537,12 @@ def evaluate_policy_on_cached(
     total_fp_det = 0
     total_enrolled_gt = 0
     total_enrolled_correct = 0
-    total_enrolled_unknown = 0
+    total_enrolled_missed_det = 0
+    total_enrolled_detected_unknown = 0
     total_enrolled_wrong = 0
     total_unenrolled_gt = 0
-    total_unenrolled_rejected = 0
+    total_unenrolled_missed_det = 0
+    total_unenrolled_detected_rejected = 0
     total_unenrolled_false_id = 0
     retries_executed = 0
     retry_reasons: dict[str, int] = {}
@@ -699,7 +706,7 @@ def evaluate_policy_on_cached(
                 total_enrolled_gt += 1
                 cat_stat["enrolled_gt"] += 1
                 if pi is None:
-                    total_enrolled_unknown += 1
+                    total_enrolled_missed_det += 1
                 else:
                     if pred_outcomes[pi] == "match" and pred_labels[pi] == g.identity:
                         total_enrolled_correct += 1
@@ -711,12 +718,14 @@ def evaluate_policy_on_cached(
                         total_enrolled_wrong += 1
                         cat_stat["enrolled_wrong"] += 1
                     else:
-                        total_enrolled_unknown += 1
+                        total_enrolled_detected_unknown += 1
             else:
                 total_unenrolled_gt += 1
                 cat_stat["unenrolled_gt"] += 1
-                if pi is None or pred_outcomes[pi] != "match":
-                    total_unenrolled_rejected += 1
+                if pi is None:
+                    total_unenrolled_missed_det += 1
+                elif pred_outcomes[pi] != "match":
+                    total_unenrolled_detected_rejected += 1
                 else:
                     total_unenrolled_false_id += 1
                     cat_stat["unenrolled_false_id"] += 1
@@ -743,6 +752,8 @@ def evaluate_policy_on_cached(
             "retry_rate_pct": round(100.0 * cs["retries"] / max(1, cs["frames"]), 2),
         }
 
+    enrolled_detected = total_enrolled_gt - total_enrolled_missed_det
+    unenrolled_detected = total_unenrolled_gt - total_unenrolled_missed_det
     return {
         "mode": mode,
         "frames": total_frames,
@@ -752,16 +763,25 @@ def evaluate_policy_on_cached(
         "det_recall_iou50": round(total_tp_det / max(1, total_gt), 4),
         "fppi": round(total_fp_det / max(1, total_frames), 4),
         "enrolled_gt_faces": total_enrolled_gt,
+        "enrolled_detected": enrolled_detected,
+        "enrolled_missed_det": total_enrolled_missed_det,
         "enrolled_correct_ids": total_enrolled_correct,
         "correct_id_rate": round(total_enrolled_correct / max(1, total_enrolled_gt), 4),
-        "enrolled_unknown_or_missed": total_enrolled_unknown,
+        "correct_id_rate_of_detected": round(total_enrolled_correct / max(1, enrolled_detected), 4),
+        "enrolled_detected_unknown": total_enrolled_detected_unknown,
+        "enrolled_unknown_or_missed": total_enrolled_missed_det + total_enrolled_detected_unknown,
         "enrolled_wrong_ids": total_enrolled_wrong,
         "unenrolled_gt_faces": total_unenrolled_gt,
-        "unenrolled_rejected_unknown": total_unenrolled_rejected,
-        "unenrolled_rejection_rate": round(total_unenrolled_rejected / max(1, total_unenrolled_gt), 4),
+        "unenrolled_detected": unenrolled_detected,
+        "unenrolled_missed_det": total_unenrolled_missed_det,
+        "unenrolled_detected_rejected_unknown": total_unenrolled_detected_rejected,
+        "unenrolled_rejection_rate_of_detected": round(
+            total_unenrolled_detected_rejected / max(1, unenrolled_detected), 4
+        ),
         "unenrolled_false_ids": total_unenrolled_false_id,
         "false_id_count": false_id_total,
         "false_id_denominator": false_id_denom,
+        "false_id_detected_denominator": enrolled_detected + unenrolled_detected,
         "mean_ttfc_frames": round(float(np.mean(ttfc_frames)), 2) if ttfc_frames else None,
         "mean_ttfc_s_at_20fps": round(float(np.mean(ttfc_frames)) / 20.0, 3) if ttfc_frames else None,
         "tracks_identified_count": len(ttfc_frames),
@@ -987,6 +1007,12 @@ def main() -> None:
         type=Path,
         default=Path("/home/hal/.gemini/antigravity-cli/brain/a509afd8-aa8e-4dba-97f9-1463c3051216/scratch/research_phase1/adaptive_selection_results.json"),
     )
+    parser.add_argument(
+        "--reuse-timing-from",
+        type=Path,
+        default=None,
+        help="Optional existing JSON whose measured onboard_timing block should be preserved without re-running the 200-frame timing pass.",
+    )
     args = parser.parse_args()
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1100,50 +1126,107 @@ def main() -> None:
             }
         )
 
-    # Step 5: Measure REAL uncached Orange Pi CPU inference latency & FPS for A, B, C, D, E
-    print("[5/5] Measuring REAL uncached Orange Pi CPU inference latency (6T det / 4T emb) for A, B, C, D, E...")
-    timing_params = {
-        "A_always_500m": {},
-        "B_always_25g": {},
-        "C_conf_only": {
-            "uncertain_thresh": c_cfg["uncertain_thresh"],
-            "window_frames": c_cfg["window_frames"],
-            "max_retries_per_window": c_cfg["max_retries_per_window"],
-        },
-        "D_conf_plus_landmark": {
-            "uncertain_thresh": d_cfg["uncertain_thresh"],
-            "instability_thresh": d_cfg["instability_thresh"],
-            "window_frames": d_cfg["window_frames"],
-            "max_retries_per_window": d_cfg["max_retries_per_window"],
-        },
-        "E_published_standard": {},
+    # Also run matched-threshold C vs D isolation at identical confidence threshold (d_cfg["uncertain_thresh"])
+    # and identical retry cap (3/20, min_gap=2) — frozen settings, zero eval-set retuning!
+    matched_thresh_c = evaluate_policy_on_cached(
+        eval_cached,
+        eval_gallery,
+        mode="C_conf_only",
+        uncertain_thresh=d_cfg["uncertain_thresh"],
+        window_frames=d_cfg["window_frames"],
+        max_retries_per_window=d_cfg["max_retries_per_window"],
+    )
+    matched_thresh_c["extra_tp_vs_500m"] = matched_thresh_c["tp_detections"] - base_tp
+    matched_thresh_c["extra_tp_per_100_retries"] = (
+        round(100.0 * matched_thresh_c["extra_tp_vs_500m"] / matched_thresh_c["retries_executed"], 2)
+        if matched_thresh_c["retries_executed"] > 0
+        else 0.0
+    )
+    matched_threshold_isolation = {
+        "shared_uncertain_thresh": d_cfg["uncertain_thresh"],
+        "shared_window_frames": d_cfg["window_frames"],
+        "shared_max_retries_per_window": d_cfg["max_retries_per_window"],
+        "d_instability_thresh": d_cfg["instability_thresh"],
+        "C_conf_only_matched_thresh": matched_thresh_c,
+        "D_conf_plus_landmark": eval_modes["D_conf_plus_landmark"],
     }
-    for mname, kw in timing_params.items():
-        t_res = measure_real_onboard_latency(eval_bgrs, eval_gallery, args.models_dir, mode=mname, max_frames=200, **kw)
-        eval_modes[mname]["onboard_timing"] = t_res
+
+    # Step 5: Measure REAL uncached Orange Pi CPU inference latency & FPS for A, B, C, D, E
+    prev_timing: dict[str, Any] = {}
+    if args.reuse_timing_from is not None and args.reuse_timing_from.is_file():
+        prev_data = json.loads(args.reuse_timing_from.read_text(encoding="utf-8"))
+        for k, v in prev_data.get("held_out_results", {}).items():
+            if isinstance(v, dict) and "onboard_timing" in v:
+                prev_timing[k] = v["onboard_timing"]
+
+    if len(prev_timing) == 5:
+        print("[5/5] Preserving existing uncached 200-frame Orange Pi CPU timing sample from", args.reuse_timing_from)
+        for mname, t_res in prev_timing.items():
+            eval_modes[mname]["onboard_timing"] = t_res
+    else:
+        print("[5/5] Measuring REAL uncached Orange Pi CPU inference latency (6T det / 4T emb) for A, B, C, D, E...")
+        timing_params = {
+            "A_always_500m": {},
+            "B_always_25g": {},
+            "C_conf_only": {
+                "uncertain_thresh": c_cfg["uncertain_thresh"],
+                "window_frames": c_cfg["window_frames"],
+                "max_retries_per_window": c_cfg["max_retries_per_window"],
+            },
+            "D_conf_plus_landmark": {
+                "uncertain_thresh": d_cfg["uncertain_thresh"],
+                "instability_thresh": d_cfg["instability_thresh"],
+                "window_frames": d_cfg["window_frames"],
+                "max_retries_per_window": d_cfg["max_retries_per_window"],
+            },
+            "E_published_standard": {},
+        }
+        for mname, kw in timing_params.items():
+            t_res = measure_real_onboard_latency(eval_bgrs, eval_gallery, args.models_dir, mode=mname, max_frames=200, **kw)
+            eval_modes[mname]["onboard_timing"] = t_res
+
+    for mname, mres in eval_modes.items():
+        t_res = mres["onboard_timing"]
         print(
-            f"  {mname:22s}: recall={eval_modes[mname]['det_recall_iou50']:.4f} "
-            f"id_rate={eval_modes[mname]['correct_id_rate']:.4f} "
-            f"false_ids={eval_modes[mname]['false_id_count']} "
-            f"retry={eval_modes[mname]['retry_rate_pct']:5.2f}% ({eval_modes[mname]['retries_executed']}) "
-            f"FPS={t_res['e2e_fps']:5.2f} med={t_res['total_median_ms']:5.1f}ms p95={t_res['total_p95_ms']:5.1f}ms"
+            f"  {mname:22s}: recall={mres['det_recall_iou50']:.4f} ({mres['tp_detections']}/{mres['gt_faces']}) "
+            f"id_rate={mres['correct_id_rate']:.4f} "
+            f"un_det_rej={mres['unenrolled_detected_rejected_unknown']}/{mres['unenrolled_detected']} (missed={mres['unenrolled_missed_det']}) "
+            f"false_ids={mres['false_id_count']} "
+            f"retry={mres['retry_rate_pct']:5.2f}% ({mres['retries_executed']}) "
+            f"FPS={t_res['e2e_fps']:5.2f}"
         )
+    print(
+        f"  [Matched-Threshold Isolation @ conf<{d_cfg['uncertain_thresh']}] "
+        f"C_matched: tp={matched_thresh_c['tp_detections']} (recall={matched_thresh_c['det_recall_iou50']:.4f}), "
+        f"retries={matched_thresh_c['retries_executed']} ({matched_thresh_c['retry_rate_pct']:.2f}%) | "
+        f"D: tp={eval_modes['D_conf_plus_landmark']['tp_detections']} (recall={eval_modes['D_conf_plus_landmark']['det_recall_iou50']:.4f}), "
+        f"retries={eval_modes['D_conf_plus_landmark']['retries_executed']} ({eval_modes['D_conf_plus_landmark']['retry_rate_pct']:.2f}%)"
+    )
 
     output = {
         "metadata": {
             "hardware": "Orange Pi 5 Pro (RK3588S, 16 GB RAM, CPU ONNX FP32 6T det / 4T emb, spinning off)",
             "detector_primary": "SCRFD-500M (640x384)",
             "detector_secondary": "SCRFD-2.5G (640x384)",
-            "gt_oracle": "SCRFD-10G (640x640) on clean uncorrupted source frames (0 GT on empty controls)",
+            "reference_pseudo_labels": (
+                "Model-generated reference pseudo-labels: SCRFD-10G (640x640) boxes and ArcFace/FAISS clean-frame "
+                "identity assignments on uncorrupted source frames (0 boxes on empty controls); distinct from "
+                "independently human-annotated WIDER FACE and COFW detection benchmarks."
+            ),
             "embedder": "w600k_mbf.onnx (512-D MobileFaceNet ArcFace, cosine threshold=0.45)",
             "tuning_frames": len(tune_cached),
             "tuning_clips": [c["clip_id"] for c in tune_clips],
             "eval_frames": len(eval_cached),
             "eval_clips": [c["clip_id"] for c in eval_clips],
-            "identity_disjoint": True,
+            "identity_disjoint_note": (
+                "Tuning and evaluation galleries have distinct clip sources and labels; however, manual audit "
+                "revealed Intel actor overlap between tuning clip T_Male (without glasses) and eval clip Walker_A "
+                "(with glasses) across different recordings."
+            ),
         },
         "tuning_calibration_15pct": cal_15,
         "held_out_results": eval_modes,
+        "matched_threshold_isolation": matched_threshold_isolation,
         "budget_curve": budget_curve,
     }
     args.out_json.write_text(json.dumps(output, indent=2), encoding="utf-8")

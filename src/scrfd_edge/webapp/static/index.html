@@ -574,6 +574,29 @@
 
       <!-- Step 2: Capture / Upload Samples + Preview + Rejection Feedback -->
       <div id="reg-step-2" class="modal-body stack-md hidden">
+        <!-- Enrollment Mode Switcher: Manual vs Smart Enrollment -->
+        <div class="enroll-mode-bar">
+          <div class="segmented-control" role="tablist" aria-label="Enrollment workflow mode">
+            <button type="button" id="reg-mode-manual" class="seg-btn active" role="tab" aria-selected="true" data-reg-mode="manual">
+              Manual Enrollment
+            </button>
+            <button type="button" id="reg-mode-smart" class="seg-btn" role="tab" aria-selected="false" data-reg-mode="smart">
+              Smart Enrollment <span class="seg-tag">Best 3</span>
+            </button>
+          </div>
+          <span id="reg-mode-hint" class="muted small-copy">Save every valid face photo you add.</span>
+        </div>
+
+        <div id="reg-smart-panel" class="smart-enroll-bar hidden">
+          <div class="smart-enroll-copy">
+            <strong>Smart Quality &amp; Diversity Selection</strong>
+            <span id="reg-smart-summary" class="muted small-copy">Collect 5–10 candidate photos from varied angles, then click Select Best 3.</span>
+          </div>
+          <button type="button" id="reg-smart-select-btn" class="btn btn-primary btn-sm" disabled>
+            Select Best 3
+          </button>
+        </div>
+
         <div class="progress-card">
           <div class="progress-head">
             <strong id="reg-progress-text">0 of 3 recommended samples ready</strong>
